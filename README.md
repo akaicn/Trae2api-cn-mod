@@ -42,6 +42,16 @@ start-trae2api.cmd
 
 停止：`stop-trae2api.cmd`。
 
+### Windows 托盘启动（移植自旧版）
+
+旧目录 `trae2api-cn.autmbak` 的托盘守护功能已移植到本仓库：
+
+- 安装托盘额外依赖：`.venv\Scripts\pip install -r requirements-tray.txt`
+- 双击 `启动服务.bat`（或直接运行 `启动服务.vbs`），右下角出现托盘图标
+- 托盘右键菜单：打开控制台 / 启动·停止授权助手 / 重启服务 / 查看日志 / 退出
+- 调试可双击 `启动服务-调试.bat`，保留带实时日志的控制台窗口
+- 详细说明见 [docs/windows-tray.md](docs/windows-tray.md)
+
 ## 配置
 
 关键变量（完整列表见 `.env.example`）：
