@@ -332,7 +332,7 @@ def build_task_body(
         "enable_terminal_tool": None,
         "enable_plan_mode": None,
         "language": "",
-        "raw_input": prompt,
+        "raw_input": "",
         "input": prompt,
         "doc_type": "",
         "sandbox_mode_enabled": "true",
@@ -341,7 +341,6 @@ def build_task_body(
         "ralph_loop_context": None,
         "is_scheduled_task": None,
     }
-    query = json.dumps([{"type": "text", "data": {"content": prompt}}], ensure_ascii=False)
     body: dict[str, Any] = {
         "agent_id": None,
         "tunnel_id": None,
@@ -363,11 +362,11 @@ def build_task_body(
         "is_solo_mode": True,
         "session_type": "side_chat",
         "permission_profile_id": "auto_approval",
-        "query": query,
+        "query": "",
         "user_input": {
             "id": uuid.uuid4().hex[:24],
-            "messages": [{"type": "text", "text_content": prompt}],
-            "query": query,
+            "messages": [],
+            "query": "",
         },
         "history_id_list": [],
         "missing_history": None,
