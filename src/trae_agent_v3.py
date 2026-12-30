@@ -30,6 +30,8 @@ from typing import Any, AsyncIterator, Mapping, Optional
 
 import httpx
 
+from . import device_identity, images
+
 AGENT_V3_ORIGIN = "https://api5-normal.mchost.guru"
 TASK_PATH = "/api/agent/v3/create_agent_task"
 
@@ -162,10 +164,24 @@ def _flatten_messages(messages: Any) -> tuple[str, str]:
         role = str(message.get("role") or "user").strip().lower()
         content = message.get("content")
         if isinstance(content, list):
-            text = "\n".join(
-                str(part.get("text") or "") if isinstance(part, Mapping) else str(part)
-                for part in content
-            )
+            text_parts: list[str] = []
+            for part in content:
+                if not isinstance(part, Mapping):
+                    text_parts.append(str(part))
+                    continue
+                part_type = str(part.get("type") or "").strip().lower()
+                if part_type in {"image_url", "input_image", "image"} or images.is_image_part(part):
+                    converted = images.to_renderer_block(part)
+                    text_parts.append(
+                        images.describe(converted) if converted else "[image omitted]"
+                    )
+                    continue
+                value = part.get("text")
+                if value is None:
+                    value = part.get("content")
+                if value is not None:
+                    text_parts.append(str(value))
+            text = "\n".join(text_parts)
         elif content is None:
             text = ""
         else:
@@ -253,6 +269,7 @@ def build_task_body(
     conversation_id: Optional[str] = None,
     user_id: str = "",
     device_id: str = "",
+    reasoning_effort_level: str = "",
 ) -> dict[str, Any]:
     """Build one create_agent_task JSON body."""
     prompt, system_prompt = _flatten_messages(messages)
@@ -404,6 +421,8 @@ def build_task_body(
     }
     if isinstance(max_tokens, (int, float)) and not isinstance(max_tokens, bool) and max_tokens > 0:
         body["max_tokens"] = min(int(max_tokens), 32768)
+    if reasoning_effort_level:
+        body["reasoning_effort"] = str(reasoning_effort_level)
     return body
 
 
@@ -524,7 +543,8 @@ async def stream_events(
     ``output`` (content / reasoning_content / tool_calls), ``token_usage``,
     ``done`` and ``error``.
     """
-    device_id, machine_id = derive_device(user_id or account_id)
+    device = device_identity.get_current_device(token=token, user_id=user_id or account_id)
+    device_id, machine_id = device.device_id, device.machine_id
     raw = json.dumps(dict(body), ensure_ascii=False).encode("utf-8")
     sealed, pin, requested_at = encrypt_body(raw)
     headers = build_headers(

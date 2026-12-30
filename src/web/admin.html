@@ -423,7 +423,13 @@ tbody tr:last-child td{border-bottom:0}
         <label class="rghint">自定义上游(可选)</label>
         <input class="kinput" id="setBaseUrl" placeholder="留空用默认网关" style="min-width:240px">
       </div>
-      <div class="rghint" style="margin-top:8px"><b>签到间隔</b>＝一键签到时相邻两个账号之间的等待秒数（错峰防风控）；<b>自定义上游</b>＝覆盖 Trae API 网关地址，日常请留空用默认值。</div>
+      <div class="arow" style="margin-top:8px">
+        <label class="rghint"><input type="checkbox" id="autoCheckinEnabled"> 每日自动签到</label>
+        <label class="rghint">时间</label>
+        <input class="kinput" id="autoCheckinTime" type="time" value="08:30" style="width:110px">
+        <label class="rghint"><input type="checkbox" id="reasoningOutputEnabled"> 输出完整思考链</label>
+      </div>
+      <div class="rghint" style="margin-top:8px"><b>签到间隔</b>＝一键签到时相邻两个账号之间的等待秒数（错峰防风控）；<b>自定义上游</b>＝覆盖 Trae API 网关地址，日常请留空用默认值；<b>每日自动签到</b>按北京时间运行；<b>完整思考链</b>等价 <code>TRAE_VERBOSE_REASONING=1</code>。</div>
     </div>
     <div class="card">
       <h2><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5.5c0 4.3-2.9 7.3-7 9-4.1-1.7-7-4.7-7-9V6z"/></svg>账号安全</h2>
@@ -677,6 +683,7 @@ function paintAccounts(d, force) {
         </div>
         <div class="aacts">
           <button class="btn${checked ? ' done' : ' primary'}" onclick="checkinOne('${esc(a.id)}',this)"${checked ? ' disabled' : ''}>${checked ? '今日已签' : '签到'}</button>
+          <button class="btn${a.model_enabled === false ? ' done' : ''}" onclick="toggleModelEnabled('${esc(a.id)}', ${a.model_enabled !== false}, this)">${a.model_enabled === false ? '模型已禁用' : '模型启用中'}</button>
           <button class="btn" onclick="switchAccount('${esc(a.id)}',this)"${isActive ? ' disabled' : ''}>切换</button>
           <button class="btn danger" onclick="removeAccount('${esc(a.id)}')">删除</button>
         </div>
@@ -721,6 +728,14 @@ async function switchAccount(id, btn) {
   try { await post('/api/accounts/switch', { account_id: id }); toast('已切换账号', true); }
   catch (e) { toast(String(e.message || e), false); }
   finally { busy(btn, false); loadAccounts(true); loadStats(); }
+}
+async function toggleModelEnabled(id, current, btn) {
+  busy(btn, true);
+  try {
+    const d = await post('/api/accounts/model-enabled', { account_id: id, enabled: !current });
+    toast(d.model_enabled ? '已启用该账号接模型请求' : '已禁用该账号接模型请求', true);
+  } catch (e) { toast(String(e.message || e), false); }
+  finally { busy(btn, false); loadAccounts(true); }
 }
 async function removeAccount(id) {
   if (!confirm('确定删除该账号？凭证将从本机移除。')) return;
@@ -942,6 +957,15 @@ async function loadSettings() {
     const radio = document.querySelector('input[name=pollMode][value="' + mode + '"]');
     if (radio) radio.checked = true;
   } catch (e) { /* keep defaults */ }
+  try {
+    const ac = await api('/api/auto-checkin');
+    $('autoCheckinEnabled').checked = !!ac.enabled;
+    if (ac.time) $('autoCheckinTime').value = ac.time;
+  } catch (e) { /* keep defaults */ }
+  try {
+    const ro = await api('/api/reasoning-output');
+    $('reasoningOutputEnabled').checked = !!ro.enabled;
+  } catch (e) { /* keep defaults */ }
 }
 async function saveSettings(btn) {
   busy(btn, true);
@@ -952,6 +976,11 @@ async function saveSettings(btn) {
       base_url: $('setBaseUrl').value.trim() || undefined,
     });
     await post('/api/polling', { enabled: $('pollEnabled').checked, mode: mode });
+    await post('/api/auto-checkin', {
+      enabled: $('autoCheckinEnabled').checked,
+      time: $('autoCheckinTime').value || '08:30',
+    });
+    await post('/api/reasoning-output', { enabled: $('reasoningOutputEnabled').checked });
     toast('设置已保存', true);
     loadSettings();
   } catch (e) { toast(String(e.message || e), false); }

@@ -12,6 +12,7 @@ import base64
 import json
 import logging
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -968,6 +969,44 @@ def get_account_record(account_id: str) -> dict:
         return dict(rec) if rec else {}
 
 
+def _record_model_enabled(record: dict) -> bool:
+    """Whether an account may receive new model-gateway requests.
+
+    ``model_enabled`` is intentionally separate from daily check-in state.
+    Older account stores do not contain the field and remain enabled for
+    backwards compatibility.
+    """
+    if not isinstance(record, dict):
+        return True
+    value = record.get('model_enabled')
+    if value is None:
+        value = record.get('model_request_enabled')
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() not in {'0', 'false', 'no', 'off'}
+    return bool(value)
+
+
+def _record_model_eligible(record: dict) -> bool:
+    return _record_valid(record) and _record_model_enabled(record)
+
+
+def is_account_model_enabled(account_id: str) -> bool:
+    with _STORE_LOCK:
+        return _record_model_enabled(_accounts.get(str(account_id or "")) or {})
+
+
+def set_account_model_enabled(account_id: str, enabled: bool) -> bool:
+    with _STORE_LOCK:
+        rec = _accounts.get(str(account_id or ""))
+        if not rec:
+            return False
+        rec["model_enabled"] = bool(enabled)
+        _save_accounts()
+        return True
+
+
 def list_accounts() -> list[dict]:
     with _STORE_LOCK:
         result = []
@@ -981,6 +1020,7 @@ def list_accounts() -> list[dict]:
                 'has_token': bool(rec.get('token')),
                 'is_active': aid == _active_account,
                 'is_valid': _record_valid(rec),
+                'model_enabled': _record_model_enabled(rec),
                 'expires': rec.get('expired_at', ''),
                 'credits': checkin.get('credits'),
                 'checked_in': checkin.get('checked_in'),
@@ -1031,6 +1071,7 @@ def add_account(creds: dict, label: str = '') -> str:
         'source': creds.get('source') or 'web-login',
         'edition': creds.get('edition') or 'cn',
         'provider_specific': psd,
+        'model_enabled': bool(creds.get('model_enabled', True)),
     }
     with _STORE_LOCK:
         _accounts[aid] = record
@@ -1132,7 +1173,7 @@ def next_polling_account() -> None:
     if not _poll_enabled:
         return
     with _STORE_LOCK:
-        ids = [aid for aid, rec in _accounts.items() if _record_valid(rec)]
+        ids = [aid for aid, rec in _accounts.items() if _record_model_eligible(rec)]
         if not ids:
             return
 
@@ -1217,3 +1258,188 @@ def set_polling_mode(mode: str) -> None:
 def get_polling_mode() -> str:
     with _STORE_LOCK:
         return _polling_mode
+
+
+def _write_env_values(values: dict) -> None:
+    """Update or append KEY=value lines in .env without touching other keys."""
+    try:
+        lines = ENV_PATH.read_text('utf-8').splitlines() if ENV_PATH.exists() else []
+        out, seen = [], set()
+        for line in lines:
+            stripped = line.strip()
+            key = ''
+            if stripped and not stripped.startswith('#') and '=' in stripped:
+                key = stripped.split('=', 1)[0].strip()
+            if key in values:
+                if key not in seen:
+                    seen.add(key)
+                    out.append(f'{key}={values[key]}')
+                continue
+            out.append(line)
+        for key, value in values.items():
+            if key not in seen:
+                out.append(f'{key}={value}')
+        ENV_PATH.write_text('\n'.join(out) + '\n', 'utf-8')
+    except Exception as e:
+        logger.warning('auth: could not save env values: %s', e)
+
+
+_REASONING_OUTPUT_ENV = 'TRAE_VERBOSE_REASONING'
+
+
+def get_reasoning_output_settings() -> dict:
+    """Return whether upstream reasoning text may be emitted to clients."""
+    with _STORE_LOCK:
+        saved = _settings.get('reasoning_output')
+        if isinstance(saved, dict):
+            return {'enabled': bool(saved.get('enabled')), 'source': 'console'}
+    enabled = os.environ.get(_REASONING_OUTPUT_ENV, '').strip().lower() in (
+        '1', 'true', 'yes', 'on',
+    )
+    return {'enabled': enabled, 'source': 'env'}
+
+
+def set_reasoning_output_settings(enabled: bool) -> dict:
+    if not isinstance(enabled, bool):
+        raise ValueError('enabled must be a boolean')
+    with _STORE_LOCK:
+        _settings['reasoning_output'] = {'enabled': enabled}
+        _save_accounts()
+    env_value = '1' if enabled else '0'
+    os.environ[_REASONING_OUTPUT_ENV] = env_value
+    _write_env_values({_REASONING_OUTPUT_ENV: env_value})
+    return get_reasoning_output_settings()
+
+
+_AUTO_ROUTE_ENV = 'TRAE_AUTO_ROUTE'
+
+
+def get_auto_route_settings() -> dict:
+    """Return the auto endpoint routing switch; console value wins over env."""
+    with _STORE_LOCK:
+        saved = _settings.get('auto_route')
+    if isinstance(saved, dict):
+        return {'enabled': bool(saved.get('enabled')), 'source': 'console'}
+    enabled = os.environ.get(_AUTO_ROUTE_ENV, '').strip().lower() in ('1', 'true', 'yes', 'on')
+    return {'enabled': enabled, 'source': 'env'}
+
+
+def set_auto_route_settings(enabled: bool) -> dict:
+    with _STORE_LOCK:
+        _settings['auto_route'] = {'enabled': bool(enabled)}
+        _save_accounts()
+    os.environ[_AUTO_ROUTE_ENV] = '1' if enabled else '0'
+    _write_env_values({_AUTO_ROUTE_ENV: '1' if enabled else '0'})
+    return get_auto_route_settings()
+
+
+_AUTO_CHECKIN_ENV = 'TRAE_AUTO_CHECKIN'
+_AUTO_CHECKIN_TIME_ENV = 'TRAE_AUTO_CHECKIN_TIME'
+_AUTO_CHECKIN_DEFAULT_TIME = '08:30'
+
+
+def normalize_checkin_time(value) -> str:
+    """Validate an HH:MM (24h) string; raise ValueError when malformed."""
+    text = str(value or '').strip()
+    m = re.fullmatch(r'(\d{1,2}):(\d{2})', text)
+    if not m:
+        raise ValueError(f'Invalid time: {text!r}, expected HH:MM')
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if hour > 23 or minute > 59:
+        raise ValueError(f'Invalid time: {text!r}, expected HH:MM')
+    return f'{hour:02d}:{minute:02d}'
+
+
+def get_auto_checkin_settings() -> dict:
+    """Return the scheduled check-in switch and daily time (UTC+8)."""
+    with _STORE_LOCK:
+        saved = _settings.get('auto_checkin')
+    if isinstance(saved, dict):
+        try:
+            time_text = normalize_checkin_time(saved.get('time'))
+        except ValueError:
+            time_text = _AUTO_CHECKIN_DEFAULT_TIME
+        return {'enabled': bool(saved.get('enabled')), 'time': time_text, 'source': 'console'}
+    enabled = os.environ.get(_AUTO_CHECKIN_ENV, '').strip().lower() in ('1', 'true', 'yes', 'on')
+    try:
+        time_text = normalize_checkin_time(
+            os.environ.get(_AUTO_CHECKIN_TIME_ENV) or _AUTO_CHECKIN_DEFAULT_TIME
+        )
+    except ValueError:
+        time_text = _AUTO_CHECKIN_DEFAULT_TIME
+    return {'enabled': enabled, 'time': time_text, 'source': 'env'}
+
+
+def set_auto_checkin_settings(enabled: bool, time_text=None) -> dict:
+    current = get_auto_checkin_settings()
+    normalized = (
+        normalize_checkin_time(time_text)
+        if time_text not in (None, '')
+        else current['time']
+    )
+    with _STORE_LOCK:
+        _settings['auto_checkin'] = {'enabled': bool(enabled), 'time': normalized}
+        _save_accounts()
+    os.environ[_AUTO_CHECKIN_ENV] = '1' if enabled else '0'
+    os.environ[_AUTO_CHECKIN_TIME_ENV] = normalized
+    _write_env_values({
+        _AUTO_CHECKIN_ENV: '1' if enabled else '0',
+        _AUTO_CHECKIN_TIME_ENV: normalized,
+    })
+    return get_auto_checkin_settings()
+
+
+_MAX_MODE_ENV = 'TRAE_REMOTE_MAX_MODE'
+_MAX_MODELS_ENV = 'TRAE_REMOTE_MAX_MODELS'
+
+
+def _normalize_max_models(models) -> str:
+    if isinstance(models, (list, tuple, set)):
+        items = list(models)
+    else:
+        items = str(models or '').replace('\n', ',').split(',')
+    out: list[str] = []
+    for item in items:
+        value = str(item or '').strip()
+        if value and value.lower() not in {v.lower() for v in out}:
+            out.append(value)
+    return ','.join(out)
+
+
+def get_max_mode_settings() -> dict:
+    with _STORE_LOCK:
+        saved = _settings.get('max_mode')
+    if isinstance(saved, dict):
+        return {
+            'enabled': bool(saved.get('enabled')),
+            'models': _normalize_max_models(saved.get('models')),
+            'source': 'console',
+        }
+    enabled = os.environ.get(_MAX_MODE_ENV, '').strip().lower() in ('1', 'true', 'yes', 'on')
+    return {
+        'enabled': enabled,
+        'models': _normalize_max_models(os.environ.get(_MAX_MODELS_ENV, '')),
+        'source': 'env',
+    }
+
+
+def apply_max_mode_settings() -> None:
+    with _STORE_LOCK:
+        saved = _settings.get('max_mode')
+    if not isinstance(saved, dict):
+        return
+    os.environ[_MAX_MODE_ENV] = '1' if saved.get('enabled') else '0'
+    os.environ[_MAX_MODELS_ENV] = _normalize_max_models(saved.get('models'))
+
+
+def set_max_mode_settings(enabled: bool, models='') -> dict:
+    normalized = _normalize_max_models(models)
+    with _STORE_LOCK:
+        _settings['max_mode'] = {'enabled': bool(enabled), 'models': normalized}
+        _save_accounts()
+    apply_max_mode_settings()
+    _write_env_values({
+        _MAX_MODE_ENV: '1' if enabled else '0',
+        _MAX_MODELS_ENV: normalized,
+    })
+    return get_max_mode_settings()

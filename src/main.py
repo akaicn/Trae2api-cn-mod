@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
+from urllib.parse import urlsplit
 
 import dotenv
 
@@ -49,21 +50,40 @@ import dotenv
 dotenv.load_dotenv()
 
 import httpx
-from fastapi import BackgroundTasks, FastAPI, Query, Request
+from fastapi import BackgroundTasks, FastAPI, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.responses import FileResponse
 
 from . import (
     auth,
     cli_client,
+    continuation,
+    images,
+    log_rotate,
     raw_client,
+    reasoning_effort,
     responses_api,
     trae_agent_v3,
     trae_client,
     trae_solo,
     traework_native_bridge,
 )
-from .model_limits import clamp_max_completion_tokens
+from .auth_helper import (
+    SUPPORTED_KINDS as HELPER_KINDS,
+    RelayURLError,
+    candidate_hosts as _helper_candidate_hosts,
+    file_name as _helper_file_name,
+    media_type as _helper_media_type,
+    normalize_listener_port as _normalize_listener_port,
+    normalize_relay_url as _normalize_relay_url,
+    pick_relay_url as _pick_relay_url,
+    render as _render_auth_helper,
+)
+from .model_limits import (
+    clamp_max_completion_tokens,
+    descriptor_max_context,
+    descriptor_supports_max_mode,
+)
 from .stats_agg import stats_agg
 from .sse import (
     EmptyUpstreamResponse,
@@ -2873,6 +2893,28 @@ async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] =
     # The gateway is case-sensitive about model ids; map whatever the caller
     # sent onto the catalog's exact spelling.
     model = trae_solo.canonical_model(model)
+    descriptor = trae_solo.descriptor_for_model(model)
+    _effort_model, effort_level = reasoning_effort.apply_reasoning_effort(
+        descriptor, options
+    )
+    requested_effort = reasoning_effort.requested_level(options)
+    if requested_effort:
+        if effort_level:
+            logger.info(
+                "reasoning effort id=%s model=%s requested=%s applied=%s",
+                request_id,
+                model,
+                requested_effort,
+                effort_level,
+            )
+        else:
+            logger.info(
+                "reasoning effort ignored id=%s model=%s requested=%s "
+                "(model does not advertise support_thinking)",
+                request_id,
+                model,
+                requested_effort,
+            )
     body = trae_solo.build_solo_body(
         messages,
         model,
@@ -2880,6 +2922,7 @@ async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] =
         tool_choice=options.get("tool_choice"),
         max_tokens=options.get("max_tokens") or options.get("max_completion_tokens"),
         session_id=str(options.get("session_id") or options.get("sessionId") or ""),
+        reasoning_effort_level=effort_level,
     )
     logger.info(
         "solo chat start id=%s account=%s model=%s messages=%d tools=%d history_tool_msgs=%d",
@@ -2924,6 +2967,7 @@ async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] =
             tools=options.get("tools"),
             max_tokens=options.get("max_tokens") or options.get("max_completion_tokens"),
             user_id=user_id,
+            reasoning_effort_level=effort_level,
         )
         if stream:
             async def gen():
@@ -3306,8 +3350,157 @@ def _update_usage_record(request_id: str, **updates: Any) -> None:
             return
 
 
-async def _dispatch_chat(messages, model, stream: bool, options: Optional[dict] = None):
+def _task_model_routing_enabled() -> bool:
+    """Whether ``model=auto`` should be assigned from task complexity."""
+    value = str(os.environ.get("TRAE_TASK_MODEL_ROUTING", "1") or "").strip().lower()
+    return value not in {"", "0", "false", "no", "off", "disabled"}
+
+
+def _task_model_is_automatic(model: Any) -> bool:
+    return str(model or "").strip().lower() in {"", "auto"}
+
+
+def _task_message_text(message: Any) -> str:
+    if not isinstance(message, Mapping):
+        return str(message or "")
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if content is None:
+        return ""
+    if isinstance(content, Mapping):
+        return " ".join(
+            _task_message_text({"content": value}) for value in content.values()
+        )
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, Mapping):
+                value = (
+                    item.get("text")
+                    or item.get("content")
+                    or item.get("value")
+                    or item.get("input")
+                    or ""
+                )
+                if isinstance(value, (Mapping, list)):
+                    parts.append(_task_message_text({"content": value}))
+                else:
+                    parts.append(str(value or ""))
+            elif item not in (None, ""):
+                parts.append(str(item))
+        return " ".join(parts)
+    return str(content)
+
+
+_TASK_COMPLEXITY_MARKERS = re.compile(
+    r"""
+    \b(?:implement|implementation|modify|change|create|write|edit|patch|refactor|
+       debug|diagnose|fix|test|review|analy[sz]e|research|deploy|download|install|
+       command|shell|script|file|files|project|repository|repo|code|coding|
+       multi[- ]?step|step[- ]?by[- ]?step|batch|automate|automation)\b
+    |(?:实现|修改|创建|编写|编辑|补丁|重构|调试|排查|修复|测试|审查|分析|研究|
+       部署|下载|安装|命令|脚本|文件|项目|仓库|代码|多步|批量|自动化|完整链路)
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def _task_is_complex(
+    messages: Optional[list[dict[str, Any]]], options: Optional[Mapping[str, Any]]
+) -> tuple[bool, str]:
+    messages = messages or []
     options = options or {}
+    if _tool_protocol_requested(dict(options), messages):
+        return True, "tools"
+    if images.messages_have_images(messages):
+        return True, "image"
+    if any(
+        isinstance(message, Mapping)
+        and str(message.get("role") or "").strip().lower() in {"tool", "function"}
+        for message in messages
+    ):
+        return True, "tool_history"
+    text = "\n".join(_task_message_text(message) for message in messages)
+    if len(messages) >= 12 or len(text) >= 16_000:
+        return True, "long_context"
+    if _TASK_COMPLEXITY_MARKERS.search(text):
+        return True, "action_or_code"
+    return False, "simple"
+
+
+def _task_model_available(model: str) -> bool:
+    candidate = str(model or "").strip().lower()
+    if not candidate:
+        return False
+    names = {
+        str(entry.get("id") or "").strip().lower()
+        for entry in trae_solo.cached_models()
+        if isinstance(entry, Mapping) and entry.get("id")
+    }
+    if candidate in names:
+        return True
+    return trae_solo.descriptor_for_model(candidate) is not None
+
+
+def _apply_task_model_routing(
+    messages: Optional[list[dict[str, Any]]],
+    model: Any,
+    options: Optional[dict],
+) -> tuple[str, dict]:
+    """Assign configured simple/complex models only for automatic requests."""
+    options = dict(options or {})
+    requested = str(model or "").strip()
+    if not _task_model_routing_enabled() or not _task_model_is_automatic(model):
+        return requested or "auto", options
+    existing = str(options.get("_task_model_effective") or "").strip()
+    if options.get("_task_model_routed") and existing:
+        return existing, options
+    complex_task, reason = _task_is_complex(messages, options)
+    simple_model = str(
+        os.environ.get("TRAE_SIMPLE_MODEL", "deepseek-v4.1-flash") or ""
+    ).strip() or "deepseek-v4.1-flash"
+    complex_model = str(
+        os.environ.get("TRAE_COMPLEX_MODEL", "6.1sol") or ""
+    ).strip() or "6.1sol"
+    candidate = complex_model if complex_task else simple_model
+    effective = candidate if _task_model_available(candidate) else "auto"
+    if effective == "auto":
+        logger.info(
+            "task model route requested=%s class=%s candidate=%s unavailable; keeping auto reason=%s",
+            requested or "auto",
+            "complex" if complex_task else "simple",
+            candidate,
+            reason,
+        )
+        return requested or "auto", options
+    options.update(
+        {
+            "_task_model_routed": True,
+            "_task_model_requested": requested or "auto",
+            "_task_model_class": "complex" if complex_task else "simple",
+            "_task_model_reason": reason,
+            "_task_model_candidate": candidate,
+            "_task_model_effective": effective,
+        }
+    )
+    if reasoning_effort.requested_level(options) == "":
+        options["reasoning_effort"] = "ultra"
+        options["_task_model_reasoning_effort"] = "ultra"
+    logger.info(
+        "task model route requested=%s class=%s candidate=%s effective=%s reason=%s",
+        requested or "auto",
+        options["_task_model_class"],
+        candidate,
+        effective,
+        reason,
+    )
+    return effective, options
+
+
+async def _dispatch_chat(messages, model, stream: bool, options: Optional[dict] = None):
+    options = dict(options or {})
+    model, options = _apply_task_model_routing(messages, model, options)
     logger.info(
         "dispatch start model=%s stream=%s messages=%d last_role=%s last_chars=%d "
         "tools=%s session=%s",
@@ -3469,6 +3662,7 @@ async def handle_chat(req: Request):
     }
     options.update(options_from_response)
     options = _apply_tool_header_hints(req, options)
+    options = reasoning_effort.normalize_options(options)
     requested_session_id = _request_session_hint(req, body)
     if requested_session_id and not options.get("session_id") and not options.get("sessionId"):
         options["session_id"] = requested_session_id
@@ -3546,6 +3740,7 @@ async def handle_responses(req: Request):
     messages = cli_client.sanitize_assistant_history_messages(messages)
 
     options = _apply_tool_header_hints(req, options)
+    options = reasoning_effort.normalize_options(options)
     option_error = _validate_chat_options(options)
     if option_error is not None:
         return option_error
@@ -3711,19 +3906,139 @@ async def _checkin_auto_retry_loop():
         await _checkin_auto_retry_cycle()
 
 
+# Scheduled daily check-in.  The loop wakes every few seconds, re-reads the
+# console settings and fires once per business day (UTC+8) after the chosen
+# time.  A relay that starts late still claims that same day.
+AUTO_CHECKIN_POLL_SECONDS = 30.0
+_AUTO_CHECKIN_STATE: dict = {
+    "running": False,
+    "last_run_at": 0.0,
+    "last_run_date": "",
+    "last_trigger": "",
+    "summary": None,
+}
+_AUTO_CHECKIN_LOCK = asyncio.Lock()
+
+
+def _auto_checkin_target(now: Optional[datetime] = None, time_text: str = "08:30") -> datetime:
+    current = now or datetime.now(_CHECKIN_TIMEZONE)
+    hour, minute = (int(part) for part in time_text.split(":", 1))
+    return current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+
+
+def _auto_checkin_next_run(settings: dict, now: Optional[datetime] = None) -> Optional[datetime]:
+    if not settings.get("enabled"):
+        return None
+    current = now or datetime.now(_CHECKIN_TIMEZONE)
+    target = _auto_checkin_target(current, settings.get("time") or "08:30")
+    if _AUTO_CHECKIN_STATE.get("last_run_date") == current.date().isoformat():
+        return target + timedelta(days=1)
+    return max(target, current)
+
+
+def _auto_checkin_due(settings: dict, now: Optional[datetime] = None) -> bool:
+    if not settings.get("enabled"):
+        return False
+    current = now or datetime.now(_CHECKIN_TIMEZONE)
+    if _AUTO_CHECKIN_STATE.get("last_run_date") == current.date().isoformat():
+        return False
+    return current >= _auto_checkin_target(current, settings.get("time") or "08:30")
+
+
+async def _auto_checkin_cycle(trigger: str = "schedule") -> dict:
+    """Claim check-in for every account with a token, strictly in order."""
+    summary = {"total": 0, "ok": 0, "skipped": 0, "failed": 0, "no_token": 0}
+    if _AUTO_CHECKIN_LOCK.locked():
+        return {**summary, "busy": True}
+    async with _AUTO_CHECKIN_LOCK:
+        _AUTO_CHECKIN_STATE["running"] = True
+        now = datetime.now(_CHECKIN_TIMEZONE)
+        try:
+            for account_id, record in list(auth.get_accounts_raw()):
+                summary["total"] += 1
+                if not (record.get("token") or ""):
+                    summary["no_token"] += 1
+                    continue
+                checkin = record.get("checkin") or {}
+                if checkin.get("checked_in") is True and _checkin_cache_is_today(record):
+                    summary["skipped"] += 1
+                    continue
+                try:
+                    result = await _claim_checkin_account(account_id)
+                except Exception as exc:
+                    logger.warning("auto checkin account=%s error: %s", account_id, exc)
+                    summary["failed"] += 1
+                    continue
+                if result.get("success"):
+                    summary["skipped" if result.get("skipped") else "ok"] += 1
+                else:
+                    summary["failed"] += 1
+        finally:
+            _AUTO_CHECKIN_STATE.update(
+                running=False,
+                last_run_at=time.time(),
+                last_trigger=trigger,
+                summary=dict(summary),
+            )
+            if trigger == "schedule":
+                _AUTO_CHECKIN_STATE["last_run_date"] = now.date().isoformat()
+        logger.info(
+            "auto checkin done trigger=%s total=%d ok=%d skipped=%d failed=%d no_token=%d",
+            trigger,
+            summary["total"],
+            summary["ok"],
+            summary["skipped"],
+            summary["failed"],
+            summary["no_token"],
+        )
+        return summary
+
+
+async def _auto_checkin_loop():
+    while True:
+        await asyncio.sleep(AUTO_CHECKIN_POLL_SECONDS)
+        try:
+            if _auto_checkin_due(auth.get_auto_checkin_settings()):
+                await _auto_checkin_cycle("schedule")
+        except Exception as exc:
+            logger.warning("auto checkin loop error: %s", exc)
+
+
+def _auto_checkin_payload() -> dict:
+    settings = auth.get_auto_checkin_settings()
+    next_run = _auto_checkin_next_run(settings)
+    last_at = float(_AUTO_CHECKIN_STATE.get("last_run_at") or 0)
+    return {
+        "success": True,
+        **settings,
+        "timezone": "Asia/Shanghai",
+        "next_run": next_run.isoformat(timespec="minutes") if next_run else None,
+        "running": bool(_AUTO_CHECKIN_STATE.get("running")),
+        "last_run_at": (
+            datetime.fromtimestamp(last_at, _CHECKIN_TIMEZONE).isoformat(timespec="seconds")
+            if last_at > 0
+            else None
+        ),
+        "last_trigger": _AUTO_CHECKIN_STATE.get("last_trigger") or None,
+        "summary": _AUTO_CHECKIN_STATE.get("summary"),
+    }
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_app()
+    log_rotate.start_log_rotation()
     web_reaper = asyncio.create_task(_web_reaper_loop())
     terminal_reaper = asyncio.create_task(_terminal_session_reaper_loop())
     checkin_retry = asyncio.create_task(_checkin_auto_retry_loop())
+    auto_checkin = asyncio.create_task(_auto_checkin_loop())
     try:
         yield
     finally:
-        for reaper in (web_reaper, terminal_reaper, checkin_retry):
+        for reaper in (web_reaper, terminal_reaper, checkin_retry, auto_checkin):
             reaper.cancel()
         await asyncio.gather(web_reaper, terminal_reaper, return_exceptions=True)
-        await asyncio.gather(checkin_retry, return_exceptions=True)
+        await asyncio.gather(checkin_retry, auto_checkin, return_exceptions=True)
         await _cancel_usage_tasks()
 
 
@@ -4182,22 +4497,134 @@ async def web_login():
 
 START_AUTH_BAT = Path(__file__).resolve().parent.parent / "start_auth.bat"
 
-@app.get("/web/login/download", response_class=FileResponse)
-async def web_login_download(as_param: str = Query("", alias="as")):
-    if as_param == "bat":
-        if not START_AUTH_BAT.exists():
-            return JSONResponse({"success": False, "error": "start_auth.bat not found"}, status_code=404)
-        return FileResponse(
-            START_AUTH_BAT,
-            media_type="application/octet-stream",
-            filename="start_auth.bat",
-        )
+def _helper_generated_at() -> str:
+    return datetime.now(_CHECKIN_TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _helper_relay_url(request: Request, relay_param: str = "") -> str:
+    """Resolve the deployment address to bake into a downloaded helper."""
+    try:
+        scheme = str(request.url.scheme or "http").lower()
+    except (AttributeError, ValueError):
+        scheme = "http"
+    host_header = str(request.headers.get("host") or "").strip()
+    trust_proxy = str(
+        os.environ.get("TRAE_TRUST_PROXY_HEADERS", "1")
+    ).strip().lower() not in ("0", "false", "no", "off")
+    forwarded_proto = str(request.headers.get("x-forwarded-proto") or "") if trust_proxy else ""
+    forwarded_host = str(request.headers.get("x-forwarded-host") or "") if trust_proxy else ""
+    if forwarded_proto.split(",")[0].strip().lower() in ("http", "https"):
+        scheme = forwarded_proto.split(",")[0].strip().lower()
+    public_base = str(os.environ.get("TRAE_PUBLIC_BASE_URL") or "").strip()
+    if public_base:
+        return _normalize_relay_url(public_base)
+    prefix = str(request.scope.get("root_path") or "").rstrip("/")
+    candidates = _helper_candidate_hosts(
+        public_base=public_base,
+        forwarded_proto=forwarded_proto,
+        forwarded_host=forwarded_host + prefix if forwarded_host else "",
+        scheme=scheme,
+        host=host_header + prefix if host_header else "",
+    )
+    browser_origin = str(relay_param or "").strip()
+    if browser_origin:
+        try:
+            browser_base = _normalize_relay_url(browser_origin)
+        except RelayURLError:
+            browser_base = ""
+        if browser_base:
+            def origin(base: str) -> tuple[str, str, int]:
+                parsed = urlsplit(_normalize_relay_url(base))
+                return (
+                    parsed.scheme,
+                    parsed.hostname or "",
+                    parsed.port or (443 if parsed.scheme == "https" else 80),
+                )
+
+            allowed_origins = set()
+            for candidate in candidates[:-1]:
+                try:
+                    allowed_origins.add(origin(candidate))
+                except RelayURLError:
+                    continue
+            if origin(browser_base) not in allowed_origins:
+                raise RelayURLError("relay URL must match the deployment host or trusted proxy")
+            candidates.insert(0, browser_base)
+    return _pick_relay_url(candidates)
+
+
+def _helper_payload(
+    request: Request, kind: str, relay_param: str = ""
+) -> tuple[str, str, str, str]:
+    kind = (kind or "py").strip().lower()
+    if kind not in HELPER_KINDS:
+        raise RelayURLError(f"unsupported helper kind: {kind}")
+    relay_url = _helper_relay_url(request, relay_param)
+    listener_port = _normalize_listener_port(
+        os.environ.get("WEB_LOGIN_LISTENER_PORT") or LOCAL_LISTENER_PORT
+    )
+    template = ""
     if not WEB_LOGIN_SCRIPT.exists():
-        return JSONResponse({"success": False, "error": "web_login.py not found"}, status_code=404)
-    return FileResponse(
-        WEB_LOGIN_SCRIPT,
-        media_type="text/plain; charset=utf-8",
-        filename="web_login.py",
+        raise FileNotFoundError("web_login.py 未随镜像打包")
+    if kind == "py":
+        template = WEB_LOGIN_SCRIPT.read_text(encoding="utf-8")
+    text = _render_auth_helper(
+        kind,
+        template=template,
+        relay_url=relay_url,
+        listener_port=listener_port,
+        client_id=TRAE_CLIENT_ID,
+        auth_url=TRAE_AUTH_URL,
+        generated_at=_helper_generated_at(),
+    )
+    filename = _helper_file_name(kind)
+    return text, filename, _helper_media_type(kind), relay_url
+
+
+@app.get("/web/login/download")
+async def web_login_download(
+    request: Request,
+    as_param: str = Query("py", alias="as"),
+    relay_param: str = Query("", alias="relay"),
+):
+    """Serve the local authorization helper with this deployment's address baked in."""
+    try:
+        payload, filename, media, relay_url = _helper_payload(request, as_param, relay_param)
+    except FileNotFoundError as exc:
+        return JSONResponse({"success": False, "error": str(exc)}, status_code=404)
+    except RelayURLError as exc:
+        return JSONResponse({"success": False, "error": f"授权助手生成参数无效: {exc}"}, status_code=400)
+    except OSError as exc:
+        return JSONResponse({"success": False, "error": f"读取模板失败: {exc}"}, status_code=500)
+    headers = {
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "Cache-Control": "no-store",
+        "X-Relay-Base-Url": relay_url,
+    }
+    return Response(content=payload.encode("utf-8"), media_type=media, headers=headers)
+
+
+@app.get("/web/login/helper-info")
+async def web_login_helper_info(request: Request, relay_param: str = Query("", alias="relay")):
+    """Report the address that generated downloads will embed."""
+    try:
+        relay_url = _helper_relay_url(request, relay_param)
+        listener_port = _normalize_listener_port(
+            os.environ.get("WEB_LOGIN_LISTENER_PORT") or LOCAL_LISTENER_PORT
+        )
+    except RelayURLError as exc:
+        return JSONResponse({"success": False, "error": str(exc)}, status_code=400)
+    return JSONResponse(
+        {
+            "success": True,
+            "relay_url": relay_url,
+            "listener_port": listener_port,
+            "generated_py": "/web/login/download?as=py",
+            "generated_bat": "/web/login/download?as=bat",
+            "generated_sh": "/web/login/download?as=sh",
+            "relay_version": app.version,
+            "revision": str(os.environ.get("RELAY_BUILD_REVISION") or "local"),
+        }
     )
 
 
@@ -5410,3 +5837,178 @@ async def api_polling(request: Request):
         auth.set_polling_mode(mode)
     polling = auth.get_polling_status()
     return JSONResponse({"success": True, "enabled": enabled, "mode": polling.get("mode", "round-robin")})
+
+
+def _truthy(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+@app.post("/api/accounts/model-enabled")
+async def api_accounts_model_enabled(request: Request):
+    """Toggle whether one account receives new model requests.
+
+    Disabled accounts remain visible and continue to participate in daily
+    check-in/status/credits operations.
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"success": False, "error": "Invalid JSON body"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"success": False, "error": "JSON body must be an object"}, status_code=400)
+    account_id = body.get("account_id") or body.get("id") or ""
+    if not isinstance(account_id, str) or not account_id.strip():
+        return JSONResponse({"success": False, "error": "account_id is required"}, status_code=400)
+    if "enabled" not in body and "model_enabled" not in body:
+        return JSONResponse({"success": False, "error": "enabled is required"}, status_code=400)
+    value = body.get("enabled", body.get("model_enabled"))
+    if isinstance(value, bool):
+        enabled = value
+    elif isinstance(value, str) and value.strip().lower() in {"true", "false"}:
+        enabled = value.strip().lower() == "true"
+    else:
+        return JSONResponse({"success": False, "error": "enabled must be a boolean"}, status_code=400)
+    account_id = account_id.strip()
+    if not auth.set_account_model_enabled(account_id, enabled):
+        return JSONResponse({"success": False, "error": "account not found"}, status_code=404)
+    account = next((item for item in auth.list_accounts() if item.get("id") == account_id), None)
+    return JSONResponse(
+        {
+            "success": True,
+            "account": account,
+            "account_id": account_id,
+            "model_enabled": bool(account and account.get("model_enabled", enabled)),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/reasoning-output")
+async def api_get_reasoning_output():
+    return JSONResponse(
+        {"success": True, **auth.get_reasoning_output_settings()},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/reasoning-output")
+async def api_set_reasoning_output(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"success": False, "error": "Invalid JSON body"}, status_code=400)
+    if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+        return JSONResponse({"success": False, "error": "enabled must be a boolean"}, status_code=400)
+    settings = auth.set_reasoning_output_settings(body["enabled"])
+    return JSONResponse({"success": True, **settings}, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/auto-route")
+async def api_get_auto_route():
+    return JSONResponse(
+        {
+            "success": True,
+            **auth.get_auto_route_settings(),
+            "tool_endpoint": "solo",
+            "chat_endpoint": "solo",
+        }
+    )
+
+
+@app.post("/api/auto-route")
+async def api_set_auto_route(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"success": False, "error": "Invalid JSON body"}, status_code=400)
+    if not isinstance(body, dict) or "enabled" not in body:
+        return JSONResponse({"success": False, "error": "enabled is required"}, status_code=400)
+    settings = auth.set_auto_route_settings(_truthy(body.get("enabled")))
+    return JSONResponse({"success": True, **settings})
+
+
+@app.get("/api/auto-checkin")
+async def api_get_auto_checkin():
+    return JSONResponse(_auto_checkin_payload(), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/auto-checkin")
+async def api_set_auto_checkin(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"success": False, "error": "Invalid JSON body"}, status_code=400)
+    if not isinstance(body, dict) or "enabled" not in body:
+        return JSONResponse({"success": False, "error": "enabled is required"}, status_code=400)
+    try:
+        auth.set_auto_checkin_settings(_truthy(body.get("enabled")), body.get("time"))
+    except ValueError as exc:
+        return JSONResponse({"success": False, "error": str(exc)}, status_code=400)
+    return JSONResponse(_auto_checkin_payload())
+
+
+@app.post("/api/auto-checkin/run")
+async def api_run_auto_checkin():
+    if _AUTO_CHECKIN_LOCK.locked():
+        return JSONResponse({**_auto_checkin_payload(), "started": False, "error": "already running"})
+    asyncio.create_task(_auto_checkin_cycle("manual"))
+    await asyncio.sleep(0)
+    return JSONResponse({**_auto_checkin_payload(), "started": True})
+
+
+@app.get("/api/max-mode")
+async def api_get_max_mode():
+    return JSONResponse({"success": True, **auth.get_max_mode_settings()})
+
+
+@app.post("/api/max-mode")
+async def api_set_max_mode(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"success": False, "error": "Invalid JSON body"}, status_code=400)
+    if not isinstance(body, dict) or "enabled" not in body:
+        return JSONResponse({"success": False, "error": "enabled is required"}, status_code=400)
+    models = body.get("models", "")
+    if models is None:
+        models = ""
+    if not isinstance(models, (str, list)):
+        return JSONResponse({"success": False, "error": "models must be a string or list"}, status_code=400)
+    settings = auth.set_max_mode_settings(_truthy(body.get("enabled")), models)
+    return JSONResponse({"success": True, **settings})
+
+
+@app.get("/api/max-mode/models")
+async def api_max_mode_models():
+    """List models whose live descriptor advertises a 1M Max profile."""
+    try:
+        if not trae_solo.cached_models():
+            account_id = str(auth.get_active_account_id() or "default")
+            record = auth.get_account_record(account_id) or {}
+            token = str(record.get("token") or auth.get_token() or "").strip()
+            if token:
+                user_id = str(record.get("user_id") or account_id or "")
+                async with httpx.AsyncClient(timeout=None) as client:
+                    await trae_solo.get_models(client, token, user_id, force=False)
+        models = []
+        for cfg in trae_solo.cached_descriptors():
+            if descriptor_supports_max_mode(cfg):
+                display = cfg.get("display_config") or {}
+                name = str(cfg.get("config_name") or "")
+                models.append(
+                    {
+                        "name": name,
+                        "display_name": str(display.get("display_name") or name),
+                        "max_context": descriptor_max_context(cfg) or 0,
+                    }
+                )
+        return JSONResponse({"success": True, "models": models})
+    except Exception as exc:
+        logger.warning("max-mode models failed: %s", exc)
+        return JSONResponse({"success": False, "error": "上游模型列表获取失败"}, status_code=502)

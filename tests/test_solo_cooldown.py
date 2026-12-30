@@ -51,9 +51,15 @@ class SoloCooldownKindTests(unittest.TestCase):
 
     def test_rate_limit_still_cools_as_soft(self):
         exc = trae_solo.SoloUpstreamError(
-            "SOLO business code 4011", code=4011, http_status=200
+            "SOLO business code 3004", code=3004, http_status=200
         )
         self.assertEqual(trae_solo.cooldown_kind_for(exc), "soft")
+
+    def test_risk_control_code_cools_as_risk(self):
+        exc = trae_solo.SoloUpstreamError(
+            "SOLO business code 4011", code=4011, http_status=200
+        )
+        self.assertEqual(trae_solo.cooldown_kind_for(exc), "risk")
 
     def test_auth_error_still_cools(self):
         exc = trae_solo.SoloUpstreamError(

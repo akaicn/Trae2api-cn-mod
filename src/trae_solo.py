@@ -36,6 +36,10 @@ from typing import Any, AsyncIterator, Mapping, Optional
 
 import httpx
 
+from . import images
+from .model_limits import descriptor_reasoning_config
+from .reasoning_effort import supported_levels
+
 logger = logging.getLogger("trae2api.solo")
 
 SOLO_GATEWAY = "https://trae-api-cn.mchost.guru"
@@ -56,6 +60,11 @@ CODE_PLAN_LIMIT = 1005
 CODE_BAD_PARAM = 4001
 CODE_QUOTA = 4008
 CODE_RATE_LIMIT = 4011
+
+# Device/account risk control codes: 4011 is rendered as a rate-limit message
+# but the desktop client calls it ABNORMAL_ACCOUNT_LIMIT.  4015/4017/4019/403
+# are hard device/account rejections, not transient limits.
+RISK_CONTROL_CODES = frozenset({4011, 4015, 4017, 4019, 403})
 
 
 # ──────────────────────────── DNS resilience ────────────────────────────
@@ -153,6 +162,8 @@ class SoloUpstreamError(RuntimeError):
             return "auth"
         if self.code == CODE_QUOTA:
             return "quota"
+        if self.code in RISK_CONTROL_CODES:
+            return "risk"
         if self.code in (CODE_RATE_LIMIT, CODE_PLAN_LIMIT):
             return "rate_limit"
         if self.code == CODE_BAD_PARAM:
@@ -195,13 +206,34 @@ def solo_headers(token: str, user_id: str, *, stream: bool = True) -> dict[str, 
 
 
 def _text_parts(content: Any) -> Any:
-    """Convert OpenAI content to the upstream block-list shape."""
+    """Convert OpenAI content to the upstream block-list shape.
+
+    OpenAI/SOLO accepts ``image_url`` parts natively, so they are kept as-is;
+    Anthropic-style ``image`` source blocks are converted to the renderer media
+    block shape the native transports understand.
+    """
     if content is None:
         return None
     if isinstance(content, str):
         return [{"type": "text", "text": content}]
     if isinstance(content, list):
-        return content
+        parts: list[Any] = []
+        for part in content:
+            if not isinstance(part, Mapping):
+                parts.append(part)
+                continue
+            part_type = str(part.get("type") or "").strip().lower()
+            if part_type == "image" and not part.get("value"):
+                converted = images.to_renderer_block(part)
+                parts.append(converted if converted else {"type": "text", "text": "[image omitted]"})
+                continue
+            if part_type in {"input_image", "image_url"} and part_type != "image_url":
+                converted = images.to_renderer_block(part)
+                if converted:
+                    parts.append(converted)
+                    continue
+            parts.append(dict(part))
+        return parts
     return [{"type": "text", "text": str(content)}]
 
 
@@ -291,6 +323,7 @@ def build_solo_body(
     tool_choice: Any = None,
     max_tokens: Optional[int] = None,
     session_id: str = "",
+    reasoning_effort_level: str = "",
 ) -> dict[str, Any]:
     """Build one ``llm_utils_chat`` request body."""
     name = str(model or "").strip() or "glm-5.2"
@@ -311,6 +344,10 @@ def build_solo_body(
             body["tool_choice"] = choice
     if isinstance(max_tokens, (int, float)) and not isinstance(max_tokens, bool) and max_tokens > 0:
         body["max_tokens"] = min(int(max_tokens), 32768)
+    if reasoning_effort_level:
+        # Native Trae reasoning tier (light / high / extra_high).  Only callers
+        # whose selected descriptor advertises support_thinking=true reach here.
+        body["reasoning_effort"] = str(reasoning_effort_level)
     return body
 
 
@@ -511,6 +548,18 @@ def catalog_model_entry(config: Mapping[str, Any]) -> dict[str, Any]:
     label = display.get("display_name") or ""
     if not label:
         label = name.replace("custom_model_", "").replace("_", " ")
+    reasoning = descriptor_reasoning_config(config)
+    capabilities: dict[str, Any] = {}
+    if isinstance(config.get("multimodal"), bool):
+        capabilities["multimodal"] = bool(config.get("multimodal"))
+    if reasoning is not None:
+        support = reasoning.get("support_thinking")
+        if isinstance(support, bool):
+            capabilities["reasoning"] = support
+        if support is True:
+            levels = supported_levels(config)
+            if levels:
+                capabilities["reasoning_effort"] = levels
     return {
         "id": name,
         "object": "model",
@@ -527,16 +576,42 @@ def catalog_model_entry(config: Mapping[str, Any]) -> dict[str, Any]:
         "multimodal": bool(display.get("multimodal")),
         "is_new": bool(display.get("is_new")),
         "credit_rate": rate,
+        "reasoning_effort_config": reasoning if reasoning is not None else None,
+        "capabilities": capabilities,
     }
 
 
 _models_cache: list[dict] = []
+_model_descriptors: dict[str, dict] = {}
 _models_cached_at = 0.0
 
 
 def cached_models() -> list[dict]:
     """Current in-memory model catalog (possibly empty before first fetch)."""
     return list(_models_cache)
+
+
+def cached_descriptors() -> list[dict]:
+    """Current raw upstream descriptors (for capability introspection)."""
+    return [dict(config) for config in _model_descriptors.values()]
+
+
+def descriptor_for_model(model: str) -> Optional[dict]:
+    """Return the live catalog descriptor for a model id, or ``None``.
+
+    Reasoning-effort support is gated exclusively by the selected model's
+    ``reasoning_effort_config`` from the upstream catalog; model names alone
+    are never treated as capability evidence.
+    """
+
+    name = canonical_model(model)
+    if name in _model_descriptors:
+        return dict(_model_descriptors[name])
+    lowered = str(name or "").strip().lower()
+    for key, config in _model_descriptors.items():
+        if key.lower() == lowered:
+            return dict(config)
+    return None
 
 
 # Exact catalog spellings, captured from get_detail_param.  The gateway is
@@ -610,6 +685,11 @@ async def get_models(
     catalog = await fetch_model_catalog(client, token, user_id)
     if catalog:
         _models_cache = [catalog_model_entry(config) for config in catalog]
+        _model_descriptors.clear()
+        for config in catalog:
+            name = str(config.get("config_name") or "").strip()
+            if name:
+                _model_descriptors[name] = dict(config)
         _models_cached_at = time.monotonic()
     return list(_models_cache)
 
@@ -694,7 +774,16 @@ async def account_cooling(account_id: str) -> tuple[bool, float, str]:
 async def cool_account(account_id: str, kind: str, detail: str = "") -> None:
     """Put an account in cooldown after an upstream-side failure."""
     key = str(account_id or "default")
-    seconds = _COOLDOWN_SECONDS.get(kind, _COOLDOWN_SECONDS["error"])
+    if kind == "risk":
+        try:
+            seconds = float(
+                os.environ.get("TRAE_RISK_CONTROL_COOLDOWN_SECONDS", "600") or 600
+            )
+        except (TypeError, ValueError):
+            seconds = 600.0
+        seconds = max(0.0, seconds)
+    else:
+        seconds = _COOLDOWN_SECONDS.get(kind, _COOLDOWN_SECONDS["error"])
     async with _cooldown_lock:
         _account_cooldown[key] = (time.monotonic() + seconds, detail or kind)
     logger.warning(
@@ -741,6 +830,8 @@ def cooldown_kind_for(exc: "SoloUpstreamError") -> Optional[str]:
         return None
     if exc.code == CODE_PLAN_LIMIT:
         return "plan"
+    if exc.code in RISK_CONTROL_CODES:
+        return "risk"
     if exc.code in (CODE_RATE_LIMIT, CODE_ACCOUNT_LIMIT):
         return "soft"
     return "error"
@@ -759,7 +850,7 @@ def classify_payload_error(data: Mapping[str, Any]) -> Optional[SoloUpstreamErro
     return SoloUpstreamError(
         f"SOLO business code {code}: {message}",
         code=code,
-        retryable=code in (CODE_RATE_LIMIT,),
+        retryable=code not in RISK_CONTROL_CODES and code in (CODE_RATE_LIMIT,),
     )
 
 
