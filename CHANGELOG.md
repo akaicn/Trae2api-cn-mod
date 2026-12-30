@@ -1,5 +1,61 @@
 # CHANGELOG — trae2api-cn
 
+## v37 (2026-12-30)：SOLO 通道被 4011 access_rejected [U002] 拒绝 → 自动切换 agent-v3
+
+### 现象
+
+2026-12-30 19:26 起，`POST /api/agent/v3/llm_utils_chat` 对所有模型返回
+`HTTP 403 {"code":4011,"message":"access_rejected [U002]"}`（48 字节 JSON，
+55~71ms 即拒，非 SSE）。`glm-5.3-flashx` 等此前正常 172 次的模型同刻全挂；
+签到 `checkin_credits/status`、积分 `ide_user_ent_usage` 用同一 token 均正常，
+额度 2600 仍在 —— 不是账号问题。
+
+### 根因
+
+Trae CN 网关对 `llm_utils_chat` 做端点级拒绝，官方桌面客户端已改走
+`POST /api/agent/v3/create_agent_task`（agent-v3）。社区独立复现并定出了三道
+请求形状门禁：
+
+1. 必须带 `X-Helios` + `X-Medusa` 两个头（任意非空值，缺一即 403）；
+2. `available_tool_list` 至少 10 项（pad 到 16 项最稳，空数组必 403）；
+3. 正文 AAD 用的不是时间戳原文以外的字段错位——AES-256-GCM 加密体要按
+   官方客户端格式：前 8 字节 key 与 `X-Request-Pin` salt 异或、
+   `X-Requested-At` 做 AAD、base64(nonce||ct||tag)。
+
+旧端点补头无效（本轮实测：加 Helios/Medusa、换 UA、换 function 仍 403）。
+
+### 修复
+
+- 新增 `src/trae_agent_v3.py`：agent-v3 wire 协议全量实现
+  - AES-256-GCM 加密体（随机 salt/nonce，`X-Request-Pin`/`X-Requested-At` 头）；
+  - 15 位 `X-Device-Id` + 64 位 `X-Machine-Id`（由 uid 稳定派生）；
+  - 官方全套头（`X-Helios`/`X-Medusa`/trace 系列/`X-Plugin-Channel` 等）；
+  - 工具声明为名为 `client` 的 MCP server，`available_tool_list` padding 到 16 项；
+  - `run_mcp` 调用解包回真实工具名/参数，SSE 事件翻译回 SOLO 消费格式
+    （thought→reasoning_content/response、tool_call→tool_calls、token_usage 累加）。
+- `src/main.py`：`run_solo_chat` 改走 `_solo_event_stream`——先走原 `llm_utils_chat`，
+  首帧前若收到 `access_rejected`/`U002`，同一请求自动切 `create_agent_task`；
+  `TRAE_SOLO_AGENT_V3=1` 可强制 agent-v3。
+- `tests/test_agent_v3.py`：8 个用例（工具表 padding、client MCP 声明、加密
+  round-trip、`run_mcp` 解包、事件翻译、用量累加、错误透传）。
+
+### 验收
+
+- 单测：`tests/test_agent_v3.py + tests/test_solo_cooldown.py` 21 passed。
+- 8092 线上实测（重启加载后）：
+  - 非流式 `kimi-k3.2-flash` → HTTP 200 正文 + usage（`credits_source: estimated`）；
+  - 流式 → 10 chunks、含 content、`[DONE]` 收尾；
+  - 带 `tools` → `finish_reason=tool_calls`，参数 `{"city":"Beijing"}` 正确；
+  - 日志：`solo llm_utils_chat rejected … switching to agent-v3`。
+- 直接对上游探针：16 项工具表 → 200 出字 + tool_call；0/1/5/9 项 → 403；
+  `llm_utils_chat` 无论怎么补头仍 403。
+
+### 附注
+
+- 排查中做 `ExchangeToken` 实验轮换了 refresh token，导致重启后一度 401；
+  已用旧 refresh token 重新换取成对凭证并写回 `accounts.json` + `.env`，
+  现值有效期至 2027-01-13。
+
 ## v36 (2026-12-23)：启动脚本旧路径修复
 
 - 项目目录已从 `A:\workspace\trae2api-cn` 迁移到 `A:\ClaudeWorkspace\trae2api-cn`，但 `launch.vbs`、`start-trae2api.cmd`、`start-trae2api-login.cmd`、`stop-trae2api.cmd` 仍硬编码旧路径。

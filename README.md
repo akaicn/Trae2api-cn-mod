@@ -49,7 +49,8 @@ start-trae2api.cmd
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `TRAE_AUTH_SOURCE` | `auto` | 认证来源 |
-| `UPSTREAM_MODE` | `solo` | 上游通道；本版仅支持 `solo`（`llm_utils_chat` + `function=solo_work_lite`） |
+| `UPSTREAM_MODE` | `solo` | 上游通道；本版仅支持 `solo`（`llm_utils_chat` + `function=solo_work_lite`，被 4011 `access_rejected [U002]` 拒绝时自动切 agent-v3 `create_agent_task`） |
+| `TRAE_SOLO_AGENT_V3` | 空 | 设为 `1` 强制走 agent-v3（`create_agent_task`）通道，跳过 `llm_utils_chat`；默认先试旧通道、被拒后切换 |
 | `TRAE_IDE_VERSION` | `0.1.52` | 客户端版本头，解锁现役模型；旧版本号报 4001 `param is invalid` |
 | `TRAE_MODEL_ALLOWLIST` | 空 | 逗号分隔的模型白名单；留空 = 放行全部。控制台「模型白名单」页读写 `data/model-allowlist.json`，**不勾任何项 = 放行全部** |
 | `TRAE_FETCH_MODEL_LIST` | `true` | 从上游拉真实模型目录（`get_detail_param`），关闭则用内置表 |

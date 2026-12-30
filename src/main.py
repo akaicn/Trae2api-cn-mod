@@ -58,6 +58,7 @@ from . import (
     cli_client,
     raw_client,
     responses_api,
+    trae_agent_v3,
     trae_client,
     trae_solo,
     traework_native_bridge,
@@ -2756,6 +2757,56 @@ def _flag_solo_truncation(
         tracker.truncated_suspect = True
 
 
+def _solo_access_rejected(exc: BaseException) -> bool:
+    """True when an agent-v3 upstream failure is a gateway access refusal."""
+    return "access_rejected" in str(exc) or "[U002]" in str(exc)
+
+
+def _solo_agent_v3_only() -> bool:
+    """True when the operator forces the agent-v3 transport."""
+    return os.environ.get("TRAE_SOLO_AGENT_V3", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+async def _solo_event_stream(
+    client,
+    token: str,
+    user_id: str,
+    body: Mapping[str, Any],
+    body_v3: Mapping[str, Any],
+    account_id: str,
+    request_id: str,
+    model: str,
+):
+    """Yield SOLO events, switching to agent-v3 on an access_rejected refusal.
+
+    ``llm_utils_chat`` answers HTTP 403 ``{"code":4011,"message":
+    "access_rejected [U002]"}`` at the gateway for every turn since
+    2026-12-26; the desktop client uses ``create_agent_task`` instead.  The
+    switch happens on the first yielded event because the async generator
+    only issues its request when iterated.
+    """
+    if _solo_agent_v3_only():
+        async for item in trae_agent_v3.stream_events(client, token, user_id, body_v3, account_id):
+            yield item
+        return
+    first = True
+    try:
+        async for item in trae_solo.stream_events(client, token, user_id, body, account_id):
+            first = False
+            yield item
+    except trae_solo.SoloUpstreamError as exc:
+        if not first or not _solo_access_rejected(exc):
+            raise
+        logger.warning(
+            "solo llm_utils_chat rejected (%s); switching to agent-v3 id=%s model=%s",
+            str(exc)[:120],
+            request_id,
+            model,
+        )
+        async for item in trae_agent_v3.stream_events(client, token, user_id, body_v3, account_id):
+            yield item
+
+
 async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] = None):
     """SOLO ``llm_utils_chat`` channel: native tools and structured tool_calls.
 
@@ -2831,7 +2882,13 @@ async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] =
         gate.release()
 
     try:
-        event_iter = trae_solo.stream_events(client, token, user_id, body, account_id)
+        body_v3 = trae_agent_v3.build_task_body(
+            messages,
+            model,
+            tools=options.get("tools"),
+            max_tokens=options.get("max_tokens") or options.get("max_completion_tokens"),
+            user_id=user_id,
+        )
         if stream:
             async def gen():
                 prefix_id = make_id()
@@ -2848,7 +2905,9 @@ async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] =
                 stream_status = "running"
                 try:
                     yield openai_chunk(prefix_id, model, {"role": "assistant"})
-                    async for event, data in event_iter:
+                    async for event, data in _solo_event_stream(
+                        client, token, user_id, body, body_v3, account_id, request_id, model
+                    ):
                         evt = str(event or "").lower()
                         if evt == "output":
                             response = data.get("response")
@@ -2972,7 +3031,9 @@ async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] =
         reasoning_chars = 0
         usage = None
         final_reason = "stop"
-        async for event, data in event_iter:
+        async for event, data in _solo_event_stream(
+            client, token, user_id, body, body_v3, account_id, request_id, model
+        ):
             evt = str(event or "").lower()
             if evt == "output":
                 response = data.get("response")
