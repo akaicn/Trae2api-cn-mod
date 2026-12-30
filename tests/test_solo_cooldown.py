@@ -228,3 +228,34 @@ async def _collect(client, account_id=""):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AccessRejectedNotAuthTests(unittest.TestCase):
+    """403 access_rejected [U002] is an endpoint refusal, not an auth failure."""
+
+    def test_403_access_rejected_does_not_refresh_token(self):
+        body = '{"code":4011,"message":"access_rejected [U002]"}'
+        resp = MagicMock()
+        resp.status_code = 403
+        resp.aread = _make_aread(body)
+        client = MagicMock()
+        attempts = []
+
+        def stream(method, url, **kwargs):
+            attempts.append(url)
+            return _AsyncContextManager(resp)
+
+        client.stream = stream
+        calls = []
+
+        async def _refresh(account_id):
+            calls.append(account_id)
+            return True
+
+        with patch("src.auth.refresh_account", new=_refresh):
+            with self.assertRaises(trae_solo.SoloUpstreamError) as ctx:
+                _run(_collect(client, "acct-1"))
+        self.assertEqual(calls, [], "403 access_rejected must not refresh the token")
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(ctx.exception.http_status, 403)
+        self.assertIn("access_rejected", str(ctx.exception))

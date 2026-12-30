@@ -369,8 +369,11 @@ async def stream_events(
                     status = response.status_code
                     # An expired Cloud-IDE-JWT arrives as 401/1001 before any
                     # frame; renew once and replay the turn instead of cooling
-                    # the account down for ten minutes.
-                    if status in (401, 403) and attempt == 1 and account_id:
+                    # the account down for ten minutes.  403 with a business
+                    # code (e.g. 4011 access_rejected [U002]) is an endpoint
+                    # refusal, not an auth problem: refreshing would rotate the
+                    # one-shot refresh token on every request.
+                    if (status == 401 or (status == 403 and code == CODE_AUTH)) and attempt == 1 and account_id:
                         from . import auth as _auth
 
                         if await _auth.refresh_account(account_id):

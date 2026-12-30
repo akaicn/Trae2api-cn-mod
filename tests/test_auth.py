@@ -147,3 +147,38 @@ class RefreshTokenRaceTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StaleEnvTokenTests(unittest.TestCase):
+    def test_bootstrap_prefers_newer_stored_token_over_env(self):
+        import base64
+        import json
+        import unittest.mock
+
+        from src import auth as A
+
+        def jwt(iat):
+            def seg(obj):
+                raw = json.dumps(obj).encode()
+                return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+            return seg({"alg": "RS256"}) + "." + seg({"iat": iat}) + ".sig"
+
+        fresh = jwt(2000)
+        stale = jwt(1000)
+        record = {"user_id": "u1", "token": fresh, "refresh_token": "r1", "expired_at": "2099-01-01T00:00:00Z"}
+        old_auth = A._auth
+        old_accounts = dict(A._accounts)
+        old_active = A._active_account
+        try:
+            A._accounts = {"u1": dict(record)}
+            A._active_account = "u1"
+            A._auth = A.AuthState(source="web-login", token=stale, user_id="u1")
+            with unittest.mock.patch.object(A, "_save_accounts"):
+                A._bootstrap_account_store()
+            self.assertEqual(A._accounts["u1"]["token"], fresh)
+            self.assertEqual(A._auth.token, fresh)
+        finally:
+            A._auth = old_auth
+            A._accounts = old_accounts
+            A._active_account = old_active

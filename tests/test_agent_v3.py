@@ -23,6 +23,12 @@ class BuildBodyTests(unittest.TestCase):
         self.assertTrue(body["agent_version"] == "v3")
         self.assertEqual(body["function"], "solo_agent")
 
+    def test_all_tool_names_listed_when_more_than_minimum(self):
+        tools = [{"type": "function", "function": {"name": f"t{i}", "parameters": {"type": "object", "properties": {}}}} for i in range(21)]
+        body = av3.build_task_body([{"role": "user", "content": "hi"}], "m", tools=tools, user_id="u")
+        self.assertEqual(body["available_tool_list"], [f"t{i}" for i in range(21)])
+        self.assertEqual(len(body["mcp_tool_list"][0]["tools"]), 21)
+
     def test_client_tools_are_declared_as_the_client_mcp_server(self):
         tools = [{
             "type": "function",

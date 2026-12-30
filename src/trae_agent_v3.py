@@ -235,7 +235,10 @@ def _tool_specs(tools: Any) -> tuple[list[dict], dict[str, list[str]], list[str]
 
 
 def _available_tools(tool_names: list[str]) -> list[str]:
-    names = list(tool_names[:MIN_AVAILABLE_TOOLS])
+    # Every declared client tool must be listed; truncating to the minimum
+    # makes the gateway refuse a request whose mcp_tool_list still names the
+    # omitted tools (observed as access_rejected U002 with 21 tools).
+    names = list(tool_names)
     if len(names) < MIN_AVAILABLE_TOOLS:
         names.extend(_PLACEHOLDER_TOOLS[: MIN_AVAILABLE_TOOLS - len(names)])
     return names

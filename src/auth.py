@@ -789,6 +789,19 @@ def _save_accounts() -> None:
         logger.warning('auth: could not save account store: %s', e)
 
 
+def _token_iat(token: str) -> int:
+    """Return the JWT ``iat`` claim (unix seconds) or 0 when unavailable."""
+    try:
+        import base64 as _b64
+        import json as _json
+        part = str(token or "").split(".")[1]
+        part += "=" * (-len(part) % 4)
+        payload = _json.loads(_b64.urlsafe_b64decode(part))
+        return int(payload.get("iat") or 0)
+    except Exception:
+        return 0
+
+
 def _bootstrap_account_store() -> None:
     global _accounts, _active_account, _poll_enabled, _settings, _aut, _polling_mode, _rotation_cursor
     try:
@@ -810,8 +823,16 @@ def _bootstrap_account_store() -> None:
     if current.token:
         aid = current.user_id or current.token[:24]
         old = _accounts.get(aid, {})
-        _accounts[aid] = _merge_state_record(current, old)
-        _active_account = aid
+        stored_token = str(old.get("token") or "")
+        if stored_token and _token_iat(stored_token) > _token_iat(current.token):
+            # The env snapshot can lag behind a refresh or web login that
+            # already persisted a newer token; keep the fresher store record
+            # instead of letting a stale .env value overwrite it.
+            _active_account = aid
+            _switch_record(old)
+        else:
+            _accounts[aid] = _merge_state_record(current, old)
+            _active_account = aid
     if current.token:
         # Store the valid env/authorize token in memory even if persistence failed.
         pass

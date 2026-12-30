@@ -2762,9 +2762,9 @@ def _solo_access_rejected(exc: BaseException) -> bool:
     return "access_rejected" in str(exc) or "[U002]" in str(exc)
 
 
-def _solo_agent_v3_only() -> bool:
-    """True when the operator forces the agent-v3 transport."""
-    return os.environ.get("TRAE_SOLO_AGENT_V3", "").strip().lower() in ("1", "true", "yes", "on")
+def _solo_legacy_chat() -> bool:
+    """True when the operator explicitly opts back into llm_utils_chat."""
+    return os.environ.get("TRAE_SOLO_LEGACY_CHAT", "").strip().lower() in ("1", "true", "yes", "on")
 
 
 async def _solo_event_stream(
@@ -2777,34 +2777,70 @@ async def _solo_event_stream(
     request_id: str,
     model: str,
 ):
-    """Yield SOLO events, switching to agent-v3 on an access_rejected refusal.
+    """Yield SOLO events from agent-v3, falling back to llm_utils_chat on demand.
 
     ``llm_utils_chat`` answers HTTP 403 ``{"code":4011,"message":
     "access_rejected [U002]"}`` at the gateway for every turn since
-    2026-12-26; the desktop client uses ``create_agent_task`` instead.  The
-    switch happens on the first yielded event because the async generator
-    only issues its request when iterated.
+    2026-12-26; the desktop client uses ``create_agent_task`` (agent-v3)
+    instead.  agent-v3 is therefore the default; ``TRAE_SOLO_LEGACY_CHAT=1``
+    restores the old endpoint first, and an access_rejected refusal there
+    still switches to agent-v3.
     """
-    if _solo_agent_v3_only():
+    if _solo_legacy_chat():
+        first = True
+        try:
+            async for item in trae_solo.stream_events(client, token, user_id, body, account_id):
+                first = False
+                yield item
+        except trae_solo.SoloUpstreamError as exc:
+            if not first or not _solo_access_rejected(exc):
+                raise
+            if account_id:
+                fresh = str((auth.get_account_record(account_id) or {}).get("token") or "").strip()
+                if fresh:
+                    token = fresh
+            logger.warning(
+                "solo llm_utils_chat rejected (%s); switching to agent-v3 id=%s model=%s",
+                str(exc)[:120],
+                request_id,
+                model,
+            )
+            async for item in trae_agent_v3.stream_events(client, token, user_id, body_v3, account_id):
+                yield item
+        return
+    async for item in _agent_v3_events(client, token, user_id, body_v3, account_id, request_id, model):
+        yield item
+
+
+async def _agent_v3_events(
+    client,
+    token: str,
+    user_id: str,
+    body_v3: Mapping[str, Any],
+    account_id: str,
+    request_id: str,
+    model: str,
+):
+    """Yield agent-v3 events, refreshing an expired token once on 401/1001."""
+    try:
         async for item in trae_agent_v3.stream_events(client, token, user_id, body_v3, account_id):
             yield item
         return
-    first = True
-    try:
-        async for item in trae_solo.stream_events(client, token, user_id, body, account_id):
-            first = False
-            yield item
-    except trae_solo.SoloUpstreamError as exc:
-        if not first or not _solo_access_rejected(exc):
+    except trae_agent_v3.AgentV3UpstreamError as exc:
+        if exc.http_status != 401 or not account_id:
+            raise
+        if not await auth.refresh_account(account_id):
+            raise
+        fresh = str((auth.get_account_record(account_id) or {}).get("token") or "").strip()
+        if not fresh:
             raise
         logger.warning(
-            "solo llm_utils_chat rejected (%s); switching to agent-v3 id=%s model=%s",
-            str(exc)[:120],
+            "solo agent-v3 401 for %s; token refreshed, retrying once id=%s",
+            account_id,
             request_id,
-            model,
         )
-        async for item in trae_agent_v3.stream_events(client, token, user_id, body_v3, account_id):
-            yield item
+    async for item in trae_agent_v3.stream_events(client, fresh, user_id, body_v3, account_id):
+        yield item
 
 
 async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] = None):

@@ -35,7 +35,10 @@ Trae CN 网关对 `llm_utils_chat` 做端点级拒绝，官方桌面客户端已
     （thought→reasoning_content/response、tool_call→tool_calls、token_usage 累加）。
 - `src/main.py`：`run_solo_chat` 改走 `_solo_event_stream`——先走原 `llm_utils_chat`，
   首帧前若收到 `access_rejected`/`U002`，同一请求自动切 `create_agent_task`；
-  `TRAE_SOLO_AGENT_V3=1` 可强制 agent-v3。
+  `TRAE_SOLO_LEGACY_CHAT=1` 可回退为先试旧通道。
+- `src/trae_solo.py`：403 只有带 `code=1001` 才视为鉴权失败并刷新 token；
+  403+4011 `access_rejected` 不再触发 `refresh_account()`（此前每个请求都会
+  轮换一次一次性 refresh token，并发时互相作废，还会白等 1~3s）。
 - `tests/test_agent_v3.py`：8 个用例（工具表 padding、client MCP 声明、加密
   round-trip、`run_mcp` 解包、事件翻译、用量累加、错误透传）。
 
@@ -55,6 +58,19 @@ Trae CN 网关对 `llm_utils_chat` 做端点级拒绝，官方桌面客户端已
 - 排查中做 `ExchangeToken` 实验轮换了 refresh token，导致重启后一度 401；
   已用旧 refresh token 重新换取成对凭证并写回 `accounts.json` + `.env`，
   现值有效期至 2027-01-13。
+
+
+### 追加 (同日)
+
+- 默认通道改为 agent-v3（`create_agent_task`）：旧 `llm_utils_chat` 恒 403 后不再先撞一次，
+  `TRAE_SOLO_LEGACY_CHAT=1` 可回退。
+- `trae_solo.py`：403 只有带 `code=1001` 才算鉴权失败；403+4011 `access_rejected` 不再
+  触发 `refresh_account()`（此前每请求轮换一次一次性 RT，并发时互相作废）。
+- `main.py`：agent-v3 收到 401 时刷新 token 重试一次。
+- `trae_agent_v3._available_tools`：`available_tool_list` 不再截断到 16 项——工具数 >16
+  （实测 21 个）时漏列的工具会让网关直接 403 `access_rejected [U002]`。
+- `auth.py`：`_bootstrap_account_store` 启动时取 `accounts.json` 与 `.env` 中 JWT `iat`
+  更新的 token，避免旧 `.env` 快照覆盖新登录/刷新后的凭证。
 
 ## v36 (2026-12-23)：启动脚本旧路径修复
 
