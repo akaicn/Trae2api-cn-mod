@@ -351,7 +351,6 @@ PUBLIC_PATHS = {
     "/api/web-auth",
     "/api/logout",
     "/api/accounts",
-    "/api/accounts/switch",
     "/api/accounts/remove",
     "/api/settings",
     "/api/polling",
@@ -1265,6 +1264,18 @@ async def _reap_idle_chat_sessions() -> int:
         return before - len(_UPSTREAM_SESSION_LEASES)
 
 
+def _select_session_account() -> tuple[str, dict]:
+    """Pick an available account for a brand-new session from the pool."""
+    account_id, record = auth.select_account(
+        exclude_ids=trae_solo.cooling_account_ids()
+    )
+    if not account_id:
+        # Single-account / all-cooling fallback: still honour model_enabled
+        # and valid credentials, just without the cooling preference.
+        account_id, record = auth.select_account()
+    return str(account_id or ""), dict(record or {})
+
+
 def _bind_chat_session(
     messages: list[dict],
     options: dict,
@@ -1277,36 +1288,15 @@ def _bind_chat_session(
     with _CHAT_SESSION_LOCK:
         _prune_chat_sessions(now)
         session_id = requested_session_id.strip()
-        inferred_account_snapshot: tuple[str, dict] | None = None
         if not session_id and _chat_has_prior_turn(messages):
-            # Capture the currently selected account once for an inferred
-            # replay. This both makes the account comparison atomic and lets a
-            # manual account switch take effect without consulting the mutable
-            # legacy getters separately.
-            inferred_account_snapshot = auth.get_active_account_snapshot()
             # Prefer the most specific known prefix, then fall back to the full
-            # replay for idempotent retries of the same request.
+            # replay for idempotent retries of the same request.  A session
+            # stays on the account chosen for its first turn; there is no
+            # manual active-account switch that could invalidate its lease.
             for length in range(len(messages), 0, -1):
                 found = _CHAT_HISTORY_SESSIONS.get(_chat_history_key(messages, length))
                 if found is not None:
-                    candidate_id = found[0]
-                    candidate_lease = _UPSTREAM_SESSION_LEASES.get(candidate_id)
-                    # A client that switched accounts and then replayed a full
-                    # OpenAI history without a relay session id must start a
-                    # fresh upstream conversation. Explicit session ids (used
-                    # by Responses continuation) bypass this branch and keep
-                    # their original credential by design.
-                    active_account = str(
-                        (inferred_account_snapshot or ("", {}))[0] or ""
-                    )
-                    if (
-                        active_account
-                        and candidate_lease is not None
-                        and candidate_lease.account_id
-                        and candidate_lease.account_id != active_account
-                    ):
-                        continue
-                    session_id = candidate_id
+                    session_id = found[0]
                     _CHAT_HISTORY_SESSIONS.move_to_end(_chat_history_key(messages, length))
                     break
         if not session_id:
@@ -1323,47 +1313,18 @@ def _bind_chat_session(
                 "solo-lite",
                 "llm_utils_chat",
             ):
-                auth.next_polling_account(
-                    exclude_ids=trae_solo.cooling_account_ids()
-                )
-            # Read the selected id and its credential record as one snapshot.
-            # Separate getter calls can race an account rotation and bind an
-            # account id to a different account's token.
-            if inferred_account_snapshot is not None and not bool(
-                auth.get_polling_status().get("enabled")
-            ):
-                account_id, record = inferred_account_snapshot
+                account_id, record = _select_session_account()
             else:
-                account_id, record = auth.get_active_account_snapshot()
-            # Keep compatibility with integrations/tests that replace the
-            # legacy getters while still preferring the atomic snapshot in
-            # normal operation.
-            if not account_id:
-                account_id = auth.get_active_account_id() or ""
-            if account_id and not record:
-                record = auth.get_account_record(account_id)
-            # A model-disabled account must not serve new model requests; pick
-            # another eligible account even when polling is disabled.
-            if account_id and record and not auth._record_model_enabled(record):
-                try:
-                    auth.next_polling_account(
-                        exclude_ids=(
-                            set(trae_solo.cooling_account_ids()) | {str(account_id)}
-                        ),
-                        force=True,
-                    )
-                    alt_id, alt_record = auth.get_active_account_snapshot()
-                    if (
-                        alt_id
-                        and alt_record
-                        and auth._record_model_enabled(alt_record)
-                        and (alt_record.get("token") or "")
-                    ):
-                        account_id, record = str(alt_id), dict(alt_record)
-                except Exception:
-                    pass
+                # Non-session callers (catalog lookups or callers choosing
+                # not to consume a rotation slot) peek the same strategy
+                # without advancing the cursor.
+                account_id, record = auth.select_account(advance=False)
+                record = dict(record or {})
+            account_id = str(account_id or "")
             token = str(record.get("token") or "")
             if not token and not account_id:
+                # CLI upstreams need no JWT; legacy env-only tests/builds may
+                # still have a configured token without a pool row.
                 token = str(auth.get_token() or "")
             billing_id = _account_id_from_token(token) or account_id
             lease = _UpstreamSessionLease(
@@ -1379,8 +1340,8 @@ def _bind_chat_session(
             )
             _UPSTREAM_SESSION_LEASES[session_id] = lease
         else:
-            # A continuation must stay on the credential captured for its first
-            # turn. Do not rotate accounts, call refresh, or mutate global auth.
+            # A continuation stays on the credential captured for its first
+            # turn. Do not rotate accounts or call refresh here.
             lease.last_client_activity = now
             _UPSTREAM_SESSION_LEASES.move_to_end(session_id)
 
@@ -1398,8 +1359,8 @@ def _bind_chat_session(
     if lease.auth_token:
         bound["_auth_token"] = lease.auth_token
     if UPSTREAM_MODE != "cli":
-        # Keep account metadata pinned with the credential. The global auth
-        # state may switch before the remote request has built its headers.
+        # Keep account metadata pinned with the credential. There is no
+        # mutable global selection to fall back to.
         # An explicit empty mapping prevents fallback to another account's
         # mutable global metadata.
         bound["provider_specific"] = dict(lease.provider_specific)
@@ -1680,8 +1641,7 @@ def _request_account_identity() -> tuple[str, str]:
     if token_identity:
         return token_identity, token
     account_id = (
-        auth.get_active_account_id()
-        or auth.get_user_id()
+        auth.get_user_id()
         or token[:16]
         or "default"
     )
@@ -2022,7 +1982,7 @@ class _UsageTracker:
         elif billing_id:
             account_id = billing_id
         if not account_id and token:
-            account_id = str(auth.get_active_account_id() or "default")
+            account_id = _account_id_from_token(token) or str(auth.get_user_id() or "default")
         if not token and account_id:
             token = str((auth.get_account_record(account_id) or {}).get("token") or "").strip()
         if not account_id and not token:
@@ -2305,9 +2265,7 @@ async def run_web_session(messages, model, stream: bool, options: Optional[dict]
     if token_identity:
         account_id = token_identity
     if not account_id:
-        account_id = str(
-            auth.get_active_account_id() or auth.get_user_id() or token[:16] or "default"
-        )
+        account_id = str(auth.get_user_id() or token[:16] or "default")
     if not token:
         token = str((auth.get_account_record(account_id) or {}).get("token") or "").strip()
     if not token:
@@ -2692,7 +2650,7 @@ def _retry_account_key(options: Optional[Mapping[str, Any]], fallback_index: int
     account_id = str(
         options.get("_account_id")
         or options.get("_billing_id")
-        or auth.get_active_account_id()
+        or auth.get_user_id()
         or ""
     )
     if account_id:
@@ -2725,12 +2683,14 @@ def _polling_retry_limit(options: Optional[Mapping[str, Any]]) -> int:
 def _next_retry_account_snapshot(
     attempted_accounts: set[str], max_rotations: int
 ) -> tuple[str, dict] | None:
-    """Rotate to an account that has not already received this request."""
+    """Pick an available account that has not already received this request."""
 
+    excluded_ids = set(trae_solo.cooling_account_ids())
     for rotation_index in range(max(1, max_rotations)):
-        auth.next_polling_account()
-        account_id, record = auth.get_active_account_snapshot()
+        account_id, record = auth.select_account(exclude_ids=excluded_ids)
         safe_record = dict(record) if isinstance(record, Mapping) else {}
+        if not account_id and not safe_record:
+            return None
         candidate_options = {
             "_account_id": str(account_id or ""),
             "_auth_token": str(safe_record.get("token") or ""),
@@ -2738,6 +2698,10 @@ def _next_retry_account_snapshot(
         account_key = _retry_account_key(candidate_options, rotation_index)
         if account_key not in attempted_accounts:
             return str(account_id or ""), safe_record
+        if account_id:
+            excluded_ids.add(str(account_id))
+        else:
+            break
     return None
 
 
@@ -3023,10 +2987,9 @@ async def _solo_next_risk_options(
     next_options = dict(options or {})
     excluded = set(trae_solo.cooling_account_ids()) | {str(account_id or "")}
     try:
-        auth.next_polling_account(exclude_ids=excluded, force=True)
+        new_account_id, record = auth.select_account(exclude_ids=excluded)
     except Exception:
         return None
-    new_account_id, record = auth.get_active_account_snapshot()
     record = dict(record or {})
     if not new_account_id or new_account_id == account_id:
         return None
@@ -3089,15 +3052,14 @@ async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] =
     if token_identity:
         account_id = token_identity
     if not account_id:
-        account_id = str(auth.get_active_account_id() or "default")
+        account_id = str(auth.get_user_id() or token[:16] or "default")
     record = auth.get_account_record(account_id) if account_id else {}
     if not token:
         token = str(record.get("token") or "").strip()
     if account_id and record and not auth._record_model_enabled(record):
         excluded = set(trae_solo.cooling_account_ids()) | {str(account_id)}
         try:
-            auth.next_polling_account(exclude_ids=excluded, force=True)
-            alt_id, alt_record = auth.get_active_account_snapshot()
+            alt_id, alt_record = auth.select_account(exclude_ids=excluded)
             alt_record = dict(alt_record or {})
             if (
                 alt_id
@@ -3119,6 +3081,19 @@ async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] =
                 options["_billing_id"] = alt_billing
                 options["_auth_user_id"] = alt_billing
                 options["_auth_token"] = token
+                alt_psd = (
+                    alt_record.get("provider_specific")
+                    or alt_record.get("providerSpecificData")
+                    or {}
+                )
+                if isinstance(alt_psd, Mapping):
+                    options["provider_specific"] = dict(alt_psd)
+                tracker = _USAGE_TRACKER.get()
+                if tracker is not None:
+                    try:
+                        await tracker.rebind(options)
+                    except Exception:
+                        pass
             else:
                 raise RuntimeError(
                     f"account {account_id} is disabled for model requests"
@@ -4121,13 +4096,9 @@ async def _dispatch_chat(messages, model, stream: bool, options: Optional[dict] 
         try:
             if mode == "raw":
                 return await run_raw_chat(messages, model, stream, options)
+            # Every upstream mode keeps the lease-bound credential; there is
+            # no mutable global active account to fall back to.
             mode_options = dict(options)
-            # Web and remote routes must receive the lease-bound credential;
-            # otherwise a concurrent account switch can make the upstream bill
-            # one token while the usage tracker records another.
-            if mode not in ("solo", "remote", "web", "ide", "traework-native"):
-                mode_options.pop("_auth_token", None)
-                mode_options.pop("_account_id", None)
             if mode == "solo":
                 try:
                     return await run_solo_chat(messages, model, stream, mode_options)
@@ -4731,14 +4702,41 @@ async def healthz():
     return {"status": "ok"}
 
 
+def _select_catalog_account() -> tuple[str, dict]:
+    """Peek one usable pool account for catalog/status lookups.
+
+    Catalog queries must not consume a rotation slot meant for new sessions,
+    so this always uses ``advance=False`` and prefers non-cooling accounts.
+    """
+    account_id, record = auth.select_account(
+        exclude_ids=trae_solo.cooling_account_ids(), advance=False
+    )
+    if not account_id:
+        account_id, record = auth.select_account(advance=False)
+    return str(account_id or ""), dict(record or {})
+
+
 @app.get("/v1/status")
 async def status():
     state = auth.get_auth()
+    status_source = state.source
+    status_edition = state.edition
+    status_host = state.host
+    has_token = bool(state.token)
+    token_ok = state.is_valid()
+    if not state.token:
+        account_id, record = _select_catalog_account()
+        if account_id and record:
+            status_source = str(record.get("source") or state.source)
+            status_edition = str(record.get("edition") or state.edition)
+            status_host = str(record.get("host") or state.host)
+            has_token = bool(record.get("token"))
+            token_ok = auth._record_valid(record)
     return {
         "status": "ok",
-        "edition": state.edition,
-        "source": state.source,
-        "base_url": state.host,
+        "edition": status_edition,
+        "source": status_source,
+        "base_url": status_host,
         "web_base": WEB_BASE,
         "upstream_mode": UPSTREAM_MODE,
         "build_revision": os.environ.get("RELAY_BUILD_REVISION", "local"),
@@ -4771,8 +4769,8 @@ async def status():
             ),
             "terminal_session_leases": True,
         },
-        "has_token": bool(state.token),
-        "token_ok": state.is_valid(),
+        "has_token": has_token,
+        "token_ok": token_ok,
         "session_idle_timeout_seconds": _CHAT_SESSION_TTL,
         "port": PORT,
         "cli": cli_client.get_cli_status(),
@@ -4784,11 +4782,10 @@ async def api_allowlist_get():
     all_ids = []
     try:
         if UPSTREAM_MODE in ("solo", "solo-lite", "llm_utils_chat"):
-            # The picker must offer what the active upstream actually serves;
-            # the legacy trae_client table lists models SOLO does not have.
-            account_id = str(auth.get_active_account_id() or "default")
-            record = auth.get_account_record(account_id) or {}
-            token = str(record.get("token") or auth.get_token() or "").strip()
+            # The picker must offer what the upstream actually serves; the
+            # legacy trae_client table lists models SOLO does not have.
+            account_id, record = _select_catalog_account()
+            token = str(record.get("token") or "").strip()
             user_id = str(record.get("user_id") or account_id or "")
             if token:
                 async with httpx.AsyncClient(timeout=None) as client:
@@ -4832,9 +4829,8 @@ async def models(request: Request):
     show_all = request.query_params.get("all", "").lower() in {"1", "true", "yes"}
     try:
         if UPSTREAM_MODE in ("solo", "solo-lite", "llm_utils_chat"):
-            account_id = str(auth.get_active_account_id() or "default")
-            record = auth.get_account_record(account_id) or {}
-            token = str(record.get("token") or auth.get_token() or "").strip()
+            account_id, record = _select_catalog_account()
+            token = str(record.get("token") or "").strip()
             if not token:
                 raise RuntimeError("No Cloud-IDE-JWT token available")
             user_id = str(record.get("user_id") or account_id or "")
@@ -4944,6 +4940,11 @@ async def api_model_test(req: Request):
         messages = [{"role": "user", "content": "Reply with exactly: pong"}]
         options = {}
     options["max_tokens"] = 64
+    options = _bind_chat_session(
+        messages,
+        options,
+        requested_session_id="probe-" + uuid_mod.uuid4().hex,
+    )
 
     started = time.monotonic()
     try:
@@ -5259,22 +5260,27 @@ async def web_auth(request: Request):
     }
     label = body.get("label") or ""
     try:
-        auth.add_account(parsed, label=label)
+        account_id = auth.add_account(parsed, label=label)
     except ValueError as e:
         return JSONResponse({"success": False, "error": str(e)}, status_code=400)
 
-    s = auth.get_auth()
+    record = auth.get_account_record(account_id)
     return JSONResponse({
         "success": True,
-        "has_token": bool(s.token),
-        "user_id": s.user_id or "",
+        "account_id": account_id,
+        "has_token": bool(record.get("token")),
+        "user_id": record.get("user_id") or "",
     })
 
 
 @app.get("/api/checkin/status")
 async def api_checkin_status():
     try:
-        data = await trae_client.fetch_checkin_credits_status()
+        account_id, record = _select_catalog_account()
+        token = str(record.get("token") or "").strip()
+        if not token:
+            raise RuntimeError("No available account for checkin status")
+        data = await trae_client.fetch_checkin_credits_status(token, account_id)
     except Exception as e:
         return JSONResponse({"success": False, "error": str(e)}, status_code=502)
     return JSONResponse({"success": True, "data": data})
@@ -5329,9 +5335,7 @@ async def api_checkin_accounts(request: Request):
                 **_cached_checkin_account_snapshot(aid, rec),
                 "error": str(item),
             }
-    return JSONResponse(
-        {"success": True, "active": auth.get_active_account_id(), "accounts": results}
-    )
+    return JSONResponse({"success": True, "accounts": results})
 
 
 @app.get("/api/checkin/credits/accounts")
@@ -5467,7 +5471,6 @@ def _cached_checkin_account_snapshot(
         "label": record.get("label") or record.get("user_id") or account_id,
         "source": record.get("source", ""),
         "has_token": bool(record.get("token")),
-        "is_active": account_id == auth.get_active_account_id(),
         "is_valid": bool(record.get("token")),
         "model_enabled": auth._record_model_enabled(record),
         "expires": record.get("expired_at", ""),
@@ -6069,12 +6072,10 @@ async def api_checkin_claim_all():
     burst as well.
     """
     raw_accounts = list(auth.get_accounts_raw())
-    active_id = auth.get_active_account_id()
     results = []
     for aid, rec in raw_accounts:
         token = rec.get("token") or ""
         row = _cached_checkin_account_snapshot(aid, rec)
-        row["is_active"] = aid == active_id
         if not token:
             row["success"] = False
             row["skipped"] = False
@@ -6105,7 +6106,6 @@ async def api_checkin_claim_credits():
             "id": aid,
             "label": label,
             "user_id": rec.get("user_id", ""),
-            "is_active": aid == auth.get_active_account_id(),
         }
         if not token:
             row["success"] = False
@@ -6185,11 +6185,22 @@ async def api_checkin_account(account_id: str):
     return JSONResponse(await _claim_checkin_account(account_id))
 
 @app.post("/api/checkin/claim")
-async def api_checkin_claim():
-    account_id = auth.get_active_account_id()
+async def api_checkin_claim(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    account_id = str(body.get("account_id") or body.get("id") or "").strip()
     if not account_id:
         return JSONResponse(
-            {"success": False, "error": "no active account"}, status_code=404
+            {"success": False, "error": "account_id is required"}, status_code=400
+        )
+    if not (auth.get_account_record(account_id).get("token") or ""):
+        return JSONResponse(
+            {"success": False, "error": "account not found or token missing"},
+            status_code=404,
         )
     return JSONResponse(await _claim_checkin_account(account_id))
 
@@ -6197,8 +6208,13 @@ async def api_checkin_claim():
 
 @app.post("/api/logout")
 async def api_logout():
-    auth.logout_active()
-    return JSONResponse({"success": True})
+    return JSONResponse(
+        {
+            "success": False,
+            "error": "active account selection was removed; use /api/accounts/remove",
+        },
+        status_code=410,
+    )
 
 
 @app.post("/api/restart")
@@ -6235,8 +6251,6 @@ async def api_restart(background: BackgroundTasks):
 async def api_cooldown_status():
     """Report every account's SOLO cooldown state (read-only)."""
     ids = [str(aid) for aid, _ in auth.get_accounts_raw()]
-    if not ids:
-        ids = [str(auth.get_active_account_id() or "default")]
     return JSONResponse({"success": True, "accounts": [trae_solo.cooldown_status(aid) for aid in ids]})
 
 
@@ -6252,8 +6266,6 @@ async def api_cooldown_clear(req: Request):
         ids = [target]
     else:
         ids = [str(aid) for aid, _ in auth.get_accounts_raw()]
-        if not ids:
-            ids = [str(auth.get_active_account_id() or "default")]
     for aid in ids:
         await trae_solo.clear_cooldown(aid)
     return JSONResponse({"success": True, "cleared": ids})
@@ -6304,33 +6316,7 @@ async def api_stop():
 async def api_accounts():
     accounts = auth.list_accounts()
     polling = auth.get_polling_status()
-    return JSONResponse({"success": True, "accounts": accounts, "polling": polling, "active": polling.get("active_account", "")})
-
-
-@app.post("/api/accounts/switch")
-async def api_accounts_switch(request: Request):
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"success": False, "error": "Invalid JSON body"}, status_code=400)
-    account_id = body.get("account_id") or body.get("id") or ""
-    if not account_id:
-        return JSONResponse({"success": False, "error": "account_id is required"}, status_code=400)
-    ok = auth.switch_account(account_id)
-    if not ok:
-        return JSONResponse({"success": False, "error": "account not found"}, status_code=404)
-    accounts = auth.list_accounts()
-    active = auth.get_active_account_id()
-    account = next((item for item in accounts if item.get("id") == active), None)
-    return JSONResponse(
-        {
-            "success": True,
-            "active": active,
-            "account": account,
-            "accounts": accounts,
-        },
-        headers={"Cache-Control": "no-store"},
-    )
+    return JSONResponse({"success": True, "accounts": accounts, "polling": polling})
 
 
 @app.post("/api/accounts/remove")
@@ -6580,9 +6566,8 @@ async def api_max_mode_models():
     """List models whose live descriptor advertises a 1M Max profile."""
     try:
         if not trae_solo.cached_models():
-            account_id = str(auth.get_active_account_id() or "default")
-            record = auth.get_account_record(account_id) or {}
-            token = str(record.get("token") or auth.get_token() or "").strip()
+            account_id, record = _select_catalog_account()
+            token = str(record.get("token") or "").strip()
             if token:
                 user_id = str(record.get("user_id") or account_id or "")
                 async with httpx.AsyncClient(timeout=None) as client:

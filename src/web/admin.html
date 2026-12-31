@@ -180,7 +180,6 @@ tbody tr:last-child td{border-bottom:0}
 .ac-cool::before{background:#f59e0b}
 .ac-bad::before{background:#f87171}
 .acct:hover{border-color:var(--line2);background:#f4f6fa}
-.acct.active{border-color:var(--acc);box-shadow:0 0 0 3px rgba(79,70,229,.12)}
 /* 模型请求已禁用：卡片灰显 + 虚线边框，但签到/积分信息仍可读 */
 .acct.model-off{background:#f8f9fb;border-style:dashed;border-color:#d7dce5}
 .acct.model-off::before{background:#94a3b8}
@@ -422,7 +421,7 @@ tbody tr:last-child td{border-bottom:0}
         <label class="rghint"><input type="radio" name="pollMode" value="round-robin"> 顺序轮换</label>
         <label class="rghint"><input type="radio" name="pollMode" value="credit-priority"> 优先低消耗</label>
       </div>
-      <div class="rghint">多账号时每次请求自动切换账号分摊用量。<b>顺序轮换</b>＝按账号列表轮着用；<b>优先低消耗</b>＝优先用剩余积分最多的账号。只有 1 个账号时本项无效。</div>
+      <div class="rghint">每次新会话发起时，从当前可用账号池中按策略选号；同一会话固定使用首次绑定的账号。<b>顺序轮换</b>＝按账号列表轮着用；<b>优先低消耗</b>＝优先用剩余积分最多的账号。关闭轮询后仍从可用账号中选择，但不再轮换。只有 1 个账号时本项无效。</div>
     </div>
     <div class="card">
       <h2><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l2.5 2.5"/></svg>签到与上游</h2>
@@ -601,9 +600,11 @@ function renderOverview() {
   const tTok = (t.in_tok || 0) + (t.out_tok || 0);
   const totTok = (tot.in_tok || 0) + (tot.out_tok || 0);
   const credit = lastOverview && lastOverview.credits;
+  const creditSub = (lastOverview && lastOverview.creditSub) || '全部可用账号通用积分合计';
+  const creditText = credit === '∞' ? '∞' : (credit !== undefined && credit !== null ? Number(credit).toFixed(0) : '–');
   // The live poll re-renders every 10s; rebuilding identical markup would
   // restart the donut/tooltip transitions for no reason.
-  const sig = JSON.stringify([statsData, credit === undefined ? null : credit]);
+  const sig = JSON.stringify([statsData, credit === undefined ? null : credit, creditSub]);
   if (sig === _ovSig) return;
   _ovSig = sig;
   $('usage').innerHTML = [
@@ -611,7 +612,7 @@ function renderOverview() {
     card(1, '累计 Tokens', fmtTok(totTok), totTok ? `${fmtYi(totTok)} · 自 ${(tot.since || '').slice(5)} 起` : '–'),
     card(4, '今日请求', t.requests, t.errors ? `<span class="serr">失败 ${t.errors}</span>` : '全部成功'),
     card(3, '今日消耗积分', '≈' + n2(t.credit), `累计 ≈${n2(tot.credit)}`),
-    card(0, '可用积分', credit !== undefined && credit !== null ? Number(credit).toFixed(0) : '–', '当前账号通用积分'),
+    card(0, '可用积分', creditText, creditSub),
     card(5, '平均首字', t.ttfb_avg_ms > 0 ? (t.ttfb_avg_ms / 1000).toFixed(1) + 's' : '–',
       t.ttfb_n > 0 ? `今日 ${t.ttfb_n} 次流式` : '今日暂无流式'),
   ].join('');
@@ -660,22 +661,32 @@ function renderDist() {
 let _acctSig = '';
 function paintAccounts(d, force) {
   const accts = d.accounts || [];
-  const active = accts.find((a) => a.id === d.active) || accts[0];
-  lastOverview = Object.assign({}, lastOverview, { credits: null });
-  if (active) {
-    const gen = (active.credits && active.credits.account_credits) || active.account_credits;
-    if (gen && !gen.unlimited) lastOverview.credits = gen.remaining;
+  // 运行概览的“可用积分”= 账号池中所有可用账号（未禁用模型且有凭证）的通用积分之和。
+  let availableCount = 0, creditCount = 0, creditSum = 0, unlimited = false;
+  for (const a of accts) {
+    if (a.model_enabled === false || a.is_valid === false || a.has_token === false) continue;
+    availableCount++;
+    const gen = (a.credits && a.credits.account_credits) || a.account_credits || {};
+    if (gen.unlimited) { unlimited = true; continue; }
+    if (gen.remaining !== undefined && gen.remaining !== null && Number.isFinite(Number(gen.remaining))) {
+      creditSum += Number(gen.remaining);
+      creditCount++;
+    }
   }
-  $('acctHint').textContent = accts.length + ' 个账号 · 当前 ' + ((active && (active.label || active.user_id)) || '–');
+  let credit = null, creditSub = availableCount ? `${availableCount} 个可用账号通用积分合计` : '暂无可用账号';
+  if (unlimited) { credit = '∞'; creditSub = '可用账号通用积分（含无限账号）'; }
+  else if (creditCount) { credit = creditSum; }
+  else if (availableCount) { creditSub = `${availableCount} 个可用账号暂无积分缓存`; }
+  lastOverview = Object.assign({}, lastOverview, { credits: credit, creditSub });
+  $('acctHint').textContent = accts.length + ' 个账号 · ' + availableCount + ' 个可用';
   if (statsData) renderOverview();
   // Auto-refresh must not rebuild the list under the cursor (a click landing
   // between render and handler would hit a detached node), so only re-render
   // when the payload actually changed.
-  const sig = JSON.stringify(accts) + '|' + d.active;
+  const sig = JSON.stringify(accts);
   if (sig !== _acctSig || force) {
     _acctSig = sig;
     $('accounts').innerHTML = accts.length ? accts.map((a) => {
-      const isActive = a.id === d.active;
       const gen = (a.credits && a.credits.account_credits) || a.account_credits || {};
       const total = (a.credits && a.credits.total_credits) || a.total_credits || {};
       const checked = a.checked_in || (a.checkin && a.checkin.checked_in);
@@ -686,10 +697,10 @@ function paintAccounts(d, force) {
       const modelOff = a.model_enabled === false;
       const st = a.is_valid === false ? '<span class="tag bad">失效</span>'
         : checked ? '<span class="tag ok">已签到</span>' : '<span class="tag cool">未签到</span>';
-      return `<div class="acct ac-${sc}${isActive ? ' active' : ''}${modelOff ? ' model-off' : ''}">
+      return `<div class="acct ac-${sc}${modelOff ? ' model-off' : ''}">
       <div class="ahead">${ini}</div>
       <div class="amain">
-        <div class="arow"><b>${esc(a.label || a.user_id || a.id)}</b>${isActive ? '<span class="tag info">当前</span>' : ''}${st}${modelOff ? '<span class="tag off" title="该账号仍正常参与签到，但不会接收模型请求">仅签到</span>' : ''}
+        <div class="arow"><b>${esc(a.label || a.user_id || a.id)}</b>${st}${modelOff ? '<span class="tag off" title="该账号仍正常参与签到，但不会接收模型请求">仅签到</span>' : ''}
           <span class="credit">积分<b>${rem}</b></span></div>
         <div class="uid">${esc(a.user_id || a.id)}</div>
         <div class="astats">
@@ -700,7 +711,6 @@ function paintAccounts(d, force) {
         <div class="aacts">
           <button class="btn${checked ? ' done' : ' primary'}" onclick="checkinOne('${esc(a.id)}',this)"${checked ? ' disabled' : ''}>${checked ? '今日已签' : '签到'}</button>
           <button class="btn${modelOff ? ' done' : ''}" onclick="toggleModelEnabled('${esc(a.id)}', ${modelOff ? 'false' : 'true'}, this)">${modelOff ? '模型已禁用' : '模型启用中'}</button>
-          <button class="btn" onclick="switchAccount('${esc(a.id)}',this)"${isActive ? ' disabled' : ''}>切换</button>
           <button class="btn danger" onclick="removeAccount('${esc(a.id)}')">删除</button>
         </div>
       </div></div>`;
@@ -738,12 +748,6 @@ async function doCheckin(btn) {
   try { await post('/api/checkin/claim-all', {}, 90000); toast('批量签到完成，明细见签到记录', true); }
   catch (e) { toast(String(e.message || e), false); }
   finally { busy(btn, false); await refreshCreditsSilent(); loadAccounts(true); loadCheckinHistory(); loadStats(); }
-}
-async function switchAccount(id, btn) {
-  busy(btn, true);
-  try { await post('/api/accounts/switch', { account_id: id }); toast('已切换账号', true); }
-  catch (e) { toast(String(e.message || e), false); }
-  finally { busy(btn, false); loadAccounts(true); loadStats(); }
 }
 async function toggleModelEnabled(id, current, btn) {
   busy(btn, true);

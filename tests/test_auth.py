@@ -58,7 +58,7 @@ class AuthStateMergeTests(unittest.TestCase):
 
 
 class RefreshTokenRaceTests(unittest.IsolatedAsyncioTestCase):
-    async def test_refresh_updates_captured_account_after_active_account_switch(self):
+    async def test_refresh_updates_selected_account_without_global_active_state(self):
         request_started = asyncio.Event()
         release_response = asyncio.Event()
         posted = {}
@@ -118,7 +118,7 @@ class RefreshTokenRaceTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(auth, "_accounts", accounts),
-            patch.object(auth, "_active_account", "account-a"),
+            patch.object(auth, "_poll_enabled", False),
             patch.object(auth, "_auth", auth._record_to_state(account_a)),
             patch.object(auth, "_save_accounts"),
             patch.object(auth, "_save_env_snapshot"),
@@ -127,22 +127,76 @@ class RefreshTokenRaceTests(unittest.IsolatedAsyncioTestCase):
             refresh_task = asyncio.create_task(auth.refresh_token())
             await request_started.wait()
 
-            self.assertTrue(auth.switch_account("account-b"))
+            # Another pool account changing while the request is in flight
+            # must not be touched by a refresh targeting account-a.
+            accounts["account-b"]["token"] = "token-b-mutated"
             release_response.set()
 
             self.assertTrue(await refresh_task)
-            self.assertEqual(auth.get_active_account_id(), "account-b")
-            self.assertEqual(auth.get_token(), "token-b")
-            self.assertEqual(accounts["account-b"]["token"], "token-b")
-            self.assertEqual(accounts["account-b"]["refresh_token"], "refresh-b")
             self.assertEqual(accounts["account-a"]["token"], "new-token-a")
             self.assertEqual(
                 accounts["account-a"]["refresh_token"], "new-refresh-a"
             )
+            self.assertEqual(accounts["account-b"]["token"], "token-b-mutated")
+            self.assertEqual(accounts["account-b"]["refresh_token"], "refresh-b")
+            self.assertFalse(hasattr(auth, "_active_account"))
+            self.assertFalse(hasattr(auth, "switch_account"))
 
         self.assertEqual(posted["url"], "https://account-a.example/cloudide/api/v3/trae/oauth/ExchangeToken")
         self.assertEqual(posted["json"]["RefreshToken"], "refresh-a")
         self.assertEqual(posted["json"]["UserID"], "account-a")
+
+
+class AccountStorePersistenceTests(unittest.TestCase):
+    def test_bootstrap_ignores_legacy_active_and_save_omits_it(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        old_accounts = auth._accounts
+        old_auth = auth._auth
+        old_cursor = auth._rotation_cursor
+        old_poll = auth._poll_enabled
+        old_mode = auth._polling_mode
+        old_settings = auth._settings
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "accounts.json"
+                path.write_text(
+                    json.dumps(
+                        {
+                            "accounts": {
+                                "a": {"token": "tok-a", "user_id": "a"},
+                                "b": {"token": "tok-b", "user_id": "b"},
+                            },
+                            "active": "b",
+                            "poll_enabled": True,
+                            "polling_mode": "credit-priority",
+                            "rotation_cursor": 1,
+                            "settings": {"max_mode": {"enabled": True}},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with (
+                    patch.object(auth, "ACCOUNTS_PATH", path),
+                    patch.object(auth, "_auth", AuthState(source="web-login")),
+                ):
+                    auth._bootstrap_account_store()
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                self.assertNotIn("active", saved)
+                self.assertEqual(set(saved["accounts"]), {"a", "b"})
+                self.assertTrue(saved["poll_enabled"])
+                self.assertEqual(saved["polling_mode"], "credit-priority")
+                self.assertEqual(saved["rotation_cursor"], 1)
+                self.assertFalse(hasattr(auth, "_active_account"))
+        finally:
+            auth._accounts = old_accounts
+            auth._auth = old_auth
+            auth._rotation_cursor = old_cursor
+            auth._poll_enabled = old_poll
+            auth._polling_mode = old_mode
+            auth._settings = old_settings
 
 
 if __name__ == "__main__":
@@ -169,10 +223,8 @@ class StaleEnvTokenTests(unittest.TestCase):
         record = {"user_id": "u1", "token": fresh, "refresh_token": "r1", "expired_at": "2099-01-01T00:00:00Z"}
         old_auth = A._auth
         old_accounts = dict(A._accounts)
-        old_active = A._active_account
         try:
             A._accounts = {"u1": dict(record)}
-            A._active_account = "u1"
             A._auth = A.AuthState(source="web-login", token=stale, user_id="u1")
             with unittest.mock.patch.object(A, "_save_accounts"):
                 A._bootstrap_account_store()
@@ -181,4 +233,3 @@ class StaleEnvTokenTests(unittest.TestCase):
         finally:
             A._auth = old_auth
             A._accounts = old_accounts
-            A._active_account = old_active

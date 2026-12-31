@@ -105,38 +105,108 @@ class AccountModelToggleSnapshotTests(unittest.TestCase):
         self.assertIs(row_default["model_enabled"], True)
 
 
-class PollingExcludeTests(unittest.TestCase):
-    def test_next_polling_account_skips_excluded_cooling_accounts(self):
-        from unittest.mock import patch
+class PollingSelectionTests(unittest.TestCase):
+    def setUp(self):
         from src import auth
 
-        accounts = {
-            "a": {"token": "tok-a", "user_id": "a"},
-            "b": {"token": "tok-b", "user_id": "b"},
-            "c": {"token": "tok-c", "user_id": "c"},
-        }
-        old_accounts = dict(auth._accounts)
-        old_active = auth._active_account
-        old_poll = auth._poll_enabled
-        old_cursor = auth._rotation_cursor
-        old_mode = auth._polling_mode
-        old_auth = auth._auth
-        try:
-            auth._accounts = {k: dict(v) for k, v in accounts.items()}
-            auth._active_account = "a"
-            auth._poll_enabled = True
-            auth._polling_mode = "round-robin"
-            auth._rotation_cursor = 0
-            with patch.object(auth, "_save_accounts"):
-                auth.next_polling_account(exclude_ids={"b"})
-            self.assertEqual(auth._active_account, "c")
-        finally:
-            auth._accounts = old_accounts
-            auth._active_account = old_active
-            auth._poll_enabled = old_poll
-            auth._rotation_cursor = old_cursor
-            auth._polling_mode = old_mode
-            auth._auth = old_auth
+        self.auth = auth
+        self._old_accounts = auth._accounts
+        self._old_poll = auth._poll_enabled
+        self._old_cursor = auth._rotation_cursor
+        self._old_mode = auth._polling_mode
+
+    def tearDown(self):
+        auth = self.auth
+        auth._accounts = self._old_accounts
+        auth._poll_enabled = self._old_poll
+        auth._rotation_cursor = self._old_cursor
+        auth._polling_mode = self._old_mode
+
+    def _set_accounts(self, accounts):
+        self.auth._accounts = {k: dict(v) for k, v in accounts.items()}
+        self.auth._rotation_cursor = 0
+
+    def test_select_account_skips_excluded_cooling_accounts_and_rotates(self):
+        auth = self.auth
+        self._set_accounts(
+            {
+                "a": {"token": "tok-a", "user_id": "a"},
+                "b": {"token": "tok-b", "user_id": "b"},
+                "c": {"token": "tok-c", "user_id": "c"},
+            }
+        )
+        auth._poll_enabled = True
+        auth._polling_mode = "round-robin"
+
+        first_id, _ = auth.select_account(exclude_ids={"b"})
+        second_id, _ = auth.select_account(exclude_ids={"b"})
+
+        self.assertEqual((first_id, second_id), ("a", "c"))
+        self.assertFalse(hasattr(auth, "_active_account"))
+        self.assertFalse(hasattr(auth, "switch_account"))
+        self.assertNotIn("active_account", auth.get_polling_status())
+
+    def test_select_account_skips_model_disabled_accounts(self):
+        auth = self.auth
+        self._set_accounts(
+            {
+                "a": {"token": "tok-a", "user_id": "a", "model_enabled": False},
+                "b": {"token": "tok-b", "user_id": "b", "model_enabled": True},
+                "c": {"token": "tok-c", "user_id": "c", "model_enabled": True},
+            }
+        )
+        auth._poll_enabled = True
+        auth._polling_mode = "round-robin"
+
+        first_id, _ = auth.select_account()
+        second_id, _ = auth.select_account()
+
+        self.assertEqual((first_id, second_id), ("b", "c"))
+
+    def test_disabled_rotation_still_selects_richest_without_moving_cursor(self):
+        auth = self.auth
+        self._set_accounts(
+            {
+                "a": {
+                    "token": "tok-a",
+                    "user_id": "a",
+                    "checkin": {"account_credits": {"remaining": 10}},
+                },
+                "b": {
+                    "token": "tok-b",
+                    "user_id": "b",
+                    "checkin": {"account_credits": {"remaining": 50}},
+                },
+            }
+        )
+        auth._poll_enabled = False
+        auth._polling_mode = "credit-priority"
+        auth._rotation_cursor = 0
+
+        first_id, _ = auth.select_account()
+        second_id, _ = auth.select_account()
+
+        self.assertEqual((first_id, second_id), ("b", "b"))
+        self.assertEqual(auth._rotation_cursor, 0)
+
+    def test_peek_does_not_advance_rotation_cursor(self):
+        auth = self.auth
+        self._set_accounts(
+            {
+                "a": {"token": "tok-a", "user_id": "a"},
+                "b": {"token": "tok-b", "user_id": "b"},
+            }
+        )
+        auth._poll_enabled = True
+        auth._polling_mode = "round-robin"
+        auth._rotation_cursor = 0
+
+        peek_id, _ = auth.select_account(advance=False)
+        next_id, _ = auth.select_account()
+
+        self.assertEqual(peek_id, "a")
+        self.assertEqual(next_id, "a")
+        self.assertEqual(auth._rotation_cursor, 1)
 
 
 if __name__ == "__main__":

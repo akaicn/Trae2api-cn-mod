@@ -100,7 +100,6 @@ _STORE_LOCK = threading.RLock()
 _account_refresh_locks: dict[str, threading.Lock] = {}
 _account_refresh_locks_guard = threading.Lock()
 _accounts: dict[str, dict] = {}
-_active_account: str = ""
 _poll_enabled: bool = False
 _polling_mode: str = "round-robin"  # "round-robin" | "credit-priority"
 _rotation_cursor: int = 0
@@ -322,26 +321,105 @@ def _load_env_overrides(state: AuthState) -> None:
 
 
 def get_auth() -> AuthState:
+    # `_auth` carries the env/startup configuration. When it has no token
+    # (e.g. accounts were added from the console), expose the next available
+    # pool account as a read-only snapshot for legacy callers; selection state
+    # itself remains per session and nothing is persisted as active.
+    if not _auth.token:
+        with _STORE_LOCK:
+            if _accounts:
+                account_id, record = _select_account_locked(set(), advance=False)
+                if account_id and record:
+                    return _record_to_state(record)
     return _auth
 
 
+def _auth_bound_account_id() -> str:
+    """Return the account id represented by the process config snapshot."""
+    state = _auth
+    if state.source == "cli" and not state.token:
+        return ""
+    if state.user_id:
+        return str(state.user_id)
+    if state.token:
+        return state.token[:24]
+    return ""
+
+
+def _auth_matches_account(account_id: str, record: dict, previous_token: str = "") -> bool:
+    """Whether ``_auth`` is the legacy env snapshot of this stored account.
+
+    ``_auth`` is only the startup/env configuration state now; it is never a
+    persisted "active account".  Token refreshes keep the env snapshot in sync
+    only for the account that originally came from the environment, so other
+    accounts in the pool never overwrite .env credentials.
+    """
+    state = _auth
+    if state.source == "cli" and not state.token:
+        return False
+    if not state.token and not state.user_id:
+        return False
+    if _auth_bound_account_id() == str(account_id or ""):
+        return True
+    if previous_token and state.token and state.token == previous_token:
+        return True
+    record_token = str((record or {}).get("token") or "")
+    return bool(state.token and record_token and state.token == record_token)
+
+
 def get_token() -> str:
+    """Return a pool credential for legacy unbound callers.
+
+    Session-bound requests carry their own account snapshot, so this helper
+    only exists for non-session paths (catalog lookups, old integrations).
+    It peeks the pool without advancing the rotation cursor and never relies
+    on a persisted active account.
+    """
+    with _STORE_LOCK:
+        if _accounts:
+            account_id, record = _select_account_locked(set(), advance=False)
+            if account_id:
+                return str(record.get("token") or "")
+            return ""
     with _auth._lock:
         return _auth.token or ""
 
 
 def get_user_id() -> str:
+    with _STORE_LOCK:
+        if _accounts:
+            account_id, record = _select_account_locked(set(), advance=False)
+            if account_id:
+                return str(record.get("user_id") or account_id or "")
+            return ""
     with _auth._lock:
         return _auth.user_id or ""
 
 
 def get_psd() -> dict:
+    with _STORE_LOCK:
+        if _accounts:
+            account_id, record = _select_account_locked(set(), advance=False)
+            if account_id:
+                return dict(
+                    record.get("provider_specific")
+                    or record.get("providerSpecificData")
+                    or {}
+                )
+            return {}
     with _auth._lock:
         return dict(_auth.provider_specific)
 
 
 def needs_refresh() -> bool:
-    state = _auth
+    state = None
+    with _STORE_LOCK:
+        if _accounts:
+            account_id, record = _select_account_locked(set(), advance=False)
+            if account_id and record:
+                state = _record_to_state(record)
+    if state is None:
+        state = _auth
     if not state.refresh_token:
         return False
     if not state.expired_at:
@@ -353,36 +431,32 @@ def needs_refresh() -> bool:
 
 
 async def refresh_token() -> bool:
-    """调用 ExchangeToken 刷新 Cloud-IDE-JWT"""
-    global _auth
+    """Refresh the account a legacy unbound caller would use.
+
+    Stored accounts are refreshed through :func:`refresh_account`, which
+    targets one account id explicitly and never changes any selection state.
+    Only when no account store entry exists at all do we fall back to updating
+    the standalone ``_auth`` env snapshot.
+    """
+    account_id = ""
+    with _STORE_LOCK:
+        if _accounts:
+            account_id, _record = _select_account_locked(set(), advance=False)
+    if account_id:
+        return await refresh_account(account_id)
+
     if not _refresh_lock.acquire(blocking=False):
         return False
     try:
-        # Capture the account and its refresh credentials together. Account
-        # polling or a console switch may replace ``_auth`` while the network
-        # request is in flight, so the response must never be written through
-        # the mutable global state.
-        with _STORE_LOCK:
-            captured_account_id = _active_account
-            captured_record = dict(_accounts.get(captured_account_id) or {})
-            captured_state = _auth
-            if captured_record:
-                rt = captured_record.get("refresh_token") or ""
-                host = captured_record.get("host") or DEFAULT_BASE_URLS.get(
-                    captured_record.get("edition", "cn"),
-                    "https://trae-api-cn.mchost.guru",
-                )
-                client_id = captured_record.get("client_id") or "ono9krqynydwx5"
-                user_id = captured_record.get("user_id") or ""
-            else:
-                with captured_state._lock:
-                    rt = captured_state.refresh_token or ""
-                    host = captured_state.host or DEFAULT_BASE_URLS.get(
-                        captured_state.edition,
-                        "https://trae-api-cn.mchost.guru",
-                    )
-                    client_id = captured_state.client_id or "ono9krqynydwx5"
-                    user_id = captured_state.user_id or ""
+        state = _auth
+        with state._lock:
+            rt = state.refresh_token or ""
+            host = state.host or DEFAULT_BASE_URLS.get(
+                state.edition,
+                "https://trae-api-cn.mchost.guru",
+            )
+            client_id = state.client_id or "ono9krqynydwx5"
+            user_id = state.user_id or ""
         if not rt:
             logger.error("auth: no refresh token, cannot refresh")
             return False
@@ -411,58 +485,13 @@ async def refresh_token() -> bool:
             return False
 
         normalized_expire = _normalize_expire(new_expire)
-        update_active_state = False
-        with _STORE_LOCK:
-            if captured_account_id:
-                current_record = _accounts.get(captured_account_id)
-                if current_record is None:
-                    logger.warning(
-                        "auth: refreshed account %s was removed before update",
-                        captured_account_id,
-                    )
-                    return False
-                current_refresh = current_record.get("refresh_token") or ""
-                if current_refresh and current_refresh != rt:
-                    logger.warning(
-                        "auth: discarded stale refresh response for account %s",
-                        captured_account_id,
-                    )
-                    return False
-                updated_record = dict(current_record)
-                updated_record.update(
-                    {
-                        "token": new_token,
-                        "refresh_token": new_refresh,
-                        "expired_at": normalized_expire,
-                        "client_id": client_id,
-                    }
-                )
-                _accounts[captured_account_id] = updated_record
-                if _active_account == captured_account_id:
-                    _switch_record(updated_record)
-                    update_active_state = True
-                _save_accounts()
-            else:
-                # Preserve the legacy single-account path, but only while the
-                # exact state captured before the request is still selected.
-                if _active_account or _auth is not captured_state:
-                    logger.warning(
-                        "auth: discarded refresh response after account switch"
-                    )
-                    return False
-                with captured_state._lock:
-                    captured_state.token = new_token
-                    captured_state.refresh_token = new_refresh
-                    captured_state.expired_at = normalized_expire
-                    captured_state.client_id = client_id
-                update_active_state = True
-
-        logger.info(
-            "auth: token refreshed%s",
-            f" for account {captured_account_id}" if captured_account_id else "",
-        )
-        if update_active_state:
-            _save_env_snapshot()
+        with state._lock:
+            state.token = new_token
+            state.refresh_token = new_refresh
+            state.expired_at = normalized_expire
+            state.client_id = client_id
+        _save_env_snapshot()
+        logger.info("auth: token refreshed")
         return True
     except Exception as e:
         logger.error("auth: refresh error: %s", e)
@@ -548,6 +577,7 @@ async def refresh_account(account_id: str) -> bool:
                     "auth: discarded stale refresh response for account %s", account_id
                 )
                 return False
+            previous_token = str(current.get("token") or "")
             current = dict(current)
             current.update(
                 {
@@ -558,13 +588,17 @@ async def refresh_account(account_id: str) -> bool:
                 }
             )
             _accounts[account_id] = current
-            if _active_account == account_id:
-                _switch_record(current)
-                # Keep the .env snapshot in step with the refreshed token; a stale
-                # snapshot is re-injected on the next boot and forces a needless
-                # 401 recovery round-trip.
-                _save_env_snapshot()
+            update_env = _auth_matches_account(
+                account_id, current, previous_token=previous_token
+            )
+            if update_env:
+                # Keep the legacy .env snapshot in step only when this is the
+                # environment-provided account; other pool accounts must never
+                # overwrite env credentials.
+                _apply_record_to_auth(current)
             _save_accounts()
+        if update_env:
+            _save_env_snapshot()
         logger.info("auth: token refreshed for account %s", account_id)
         return True
     except Exception as exc:
@@ -641,7 +675,7 @@ def apply_oauth_callback(
             psd["screenName"] = screen_name
         state.source = "env"
     _save_env_snapshot()
-    _persist_active_account()
+    _persist_auth_state_account()
     logger.info("auth: web login credentials saved (user=%s)", state.user_id or "unknown")
 
 
@@ -779,7 +813,6 @@ def _save_accounts() -> None:
         ACCOUNTS_PATH.parent.mkdir(parents=True, exist_ok=True)
         data = {
             'accounts': _accounts,
-            'active': _active_account,
             'poll_enabled': _poll_enabled,
             'polling_mode': _polling_mode,
             'rotation_cursor': _rotation_cursor,
@@ -804,12 +837,14 @@ def _token_iat(token: str) -> int:
 
 
 def _bootstrap_account_store() -> None:
-    global _accounts, _active_account, _poll_enabled, _settings, _aut, _polling_mode, _rotation_cursor
+    global _accounts, _poll_enabled, _settings, _polling_mode, _rotation_cursor
     try:
         if ACCOUNTS_PATH.exists():
             data = json.loads(ACCOUNTS_PATH.read_text('utf-8'))
             _accounts = data.get('accounts', {}) or {}
-            _active_account = data.get('active', '') or ''
+            # Older versions persisted an ``active`` account id.  Account
+            # selection now happens per session from the available pool, so
+            # ignore that legacy field and drop it on the next save.
             _poll_enabled = bool(data.get('poll_enabled', False))
             _settings = data.get('settings', {}) or {}
             _polling_mode = data.get('polling_mode', 'round-robin') or 'round-robin'
@@ -829,51 +864,24 @@ def _bootstrap_account_store() -> None:
             # The env snapshot can lag behind a refresh or web login that
             # already persisted a newer token; keep the fresher store record
             # instead of letting a stale .env value overwrite it.
-            _active_account = aid
-            _switch_record(old)
+            _apply_record_to_auth(old)
         else:
             _accounts[aid] = _merge_state_record(current, old)
-            _active_account = aid
-    if current.token:
-        # Store the valid env/authorize token in memory even if persistence failed.
-        pass
-    elif _active_account and _active_account in _accounts:
-        # Always load the selected account; treat as usable as long as it has a token.
-        _switch_record(_accounts[_active_account])
-    else:
-        # Prefer a valid account, but fall back to any account with a token so a
-        # fresh deploy with an expired-at field still becomes usable.
-        for aid, rec in _accounts.items():
-            if _record_valid(rec):
-                _active_account = aid
-                _switch_record(rec)
-                break
-        else:
-            for aid, rec in _accounts.items():
-                if rec.get('token'):
-                    _active_account = aid
-                    _switch_record(rec)
-                    break
-            else:
-                _active_account = next(iter(_accounts), '')
-                if _active_account:
-                    _switch_record(_accounts[_active_account])
     _save_accounts()
 
 
-def _persist_active_account() -> None:
-    global _active_account
+def _persist_auth_state_account() -> None:
+    """Upsert the env/oauth auth snapshot as a pool entry (no active account)."""
     state = _auth
     if not state.token:
         return
     aid = state.user_id or state.token[:24]
     old = _accounts.get(aid, {})
     _accounts[aid] = _merge_state_record(state, old)
-    _active_account = aid
     _save_accounts()
 
 
-def _switch_record(record: dict) -> None:
+def _apply_record_to_auth(record: dict) -> None:
     global _auth
     _auth = _record_to_state(record)
 
@@ -882,25 +890,6 @@ def get_accounts_raw() -> list[tuple[str, dict]]:
     """Return (account_id, record) pairs without exposing secrets in the API layer."""
     with _STORE_LOCK:
         return [(aid, dict(rec)) for aid, rec in _accounts.items()]
-
-
-def get_active_account_id() -> str:
-    with _STORE_LOCK:
-        return _active_account
-
-
-def get_active_account_snapshot() -> tuple[str, dict]:
-    """Return the selected account id and its credential record atomically.
-
-    Account polling and the web console can switch the global account while a
-    request is being prepared.  Callers that need a token plus its owning id
-    must read both values under the same store lock; otherwise an id from one
-    account can be paired with a token from another account.
-    """
-
-    with _STORE_LOCK:
-        account_id = _active_account
-        return account_id, dict(_accounts.get(account_id) or {})
 
 
 def set_account_checkin(account_id: str, data: dict) -> None:
@@ -1018,7 +1007,6 @@ def list_accounts() -> list[dict]:
                 'label': rec.get('label', ''),
                 'source': rec.get('source', ''),
                 'has_token': bool(rec.get('token')),
-                'is_active': aid == _active_account,
                 'is_valid': _record_valid(rec),
                 'model_enabled': _record_model_enabled(rec),
                 'expires': rec.get('expired_at', ''),
@@ -1037,7 +1025,6 @@ def list_accounts() -> list[dict]:
 
 
 def add_account(creds: dict, label: str = '') -> str:
-    global _active_account
     token = creds.get('token') or ''
     if not token:
         raise ValueError('token is required')
@@ -1075,48 +1062,11 @@ def add_account(creds: dict, label: str = '') -> str:
     }
     with _STORE_LOCK:
         _accounts[aid] = record
-        _active_account = aid
-        _switch_record(record)
         _save_accounts()
-    _save_env_snapshot()
     return aid
 
 
-def remove_account(account_id: str) -> bool:
-    global _active_account
-    with _STORE_LOCK:
-        if account_id not in _accounts:
-            return False
-        del _accounts[account_id]
-        next_id = ''
-        if _active_account == account_id:
-            _active_account = ''
-            for aid, rec in _accounts.items():
-                if _record_valid(rec):
-                    next_id = aid
-                    break
-            if next_id:
-                _active_account = next_id
-                _switch_record(_accounts[next_id])
-            else:
-                clear_active_auth()
-        _save_accounts()
-        return True
-
-
-def switch_account(account_id: str) -> bool:
-    global _active_account
-    with _STORE_LOCK:
-        if account_id not in _accounts:
-            return False
-        _active_account = account_id
-        _switch_record(_accounts[account_id])
-        _save_accounts()
-    _save_env_snapshot()
-    return True
-
-
-def clear_active_auth() -> None:
+def _clear_env_auth_state() -> None:
     state = _auth
     with state._lock:
         state.token = ''
@@ -1125,28 +1075,21 @@ def clear_active_auth() -> None:
         state.expired_at = ''
         state.refresh_expired_at = ''
         state.provider_specific.clear()
-    _save_env_snapshot()
 
 
-def logout_active() -> bool:
-    global _active_account
+def remove_account(account_id: str) -> bool:
+    clear_env = False
     with _STORE_LOCK:
-        aid = _active_account
-        if aid in _accounts:
-            del _accounts[aid]
-        _active_account = ''
-        next_id = ''
-        for account_id, rec in _accounts.items():
-            if _record_valid(rec):
-                next_id = account_id
-                break
-        if next_id:
-            _active_account = next_id
-            _switch_record(_accounts[next_id])
-        else:
-            clear_active_auth()
+        record = _accounts.get(account_id)
+        if record is None:
+            return False
+        clear_env = _auth_matches_account(account_id, record)
+        del _accounts[account_id]
+        if clear_env:
+            # Do not let a deleted env-backed account come back on restart.
+            _clear_env_auth_state()
         _save_accounts()
-    if next_id:
+    if clear_env:
         _save_env_snapshot()
     return True
 
@@ -1162,52 +1105,82 @@ def get_polling_status() -> dict:
     with _STORE_LOCK:
         return {
             'enabled': _poll_enabled,
-            'active_account': _active_account,
             'account_count': len(_accounts),
             'mode': _polling_mode,
         }
 
 
-def next_polling_account(
-    exclude_ids: Optional[set[str]] = None,
-    *,
-    force: bool = False,
-) -> None:
-    global _active_account, _rotation_cursor
-    if not _poll_enabled and not force:
-        return
-    excluded = {str(item) for item in (exclude_ids or set()) if str(item)}
-    with _STORE_LOCK:
+def _eligible_account_ids_locked(excluded: set[str]) -> list[str]:
+    """Account ids available for a new model request, in strategy order."""
+    ids = [
+        aid
+        for aid, rec in _accounts.items()
+        if _record_model_eligible(rec) and aid not in excluded
+    ]
+    if not ids:
+        # Tokens whose local expiry timestamp has passed can still be renewed
+        # on the first upstream 401, so keep them as a last-resort pool.  A
+        # model-disabled account is never eligible.
         ids = [
             aid
             for aid, rec in _accounts.items()
-            if _record_model_eligible(rec) and aid not in excluded
+            if _record_model_enabled(rec)
+            and str(rec.get("token") or "")
+            and aid not in excluded
         ]
-        if not ids:
-            return
+    if not ids:
+        return []
 
-        # Credit-priority: sort by remaining credits descending (more credits = higher priority)
-        if _polling_mode == "credit-priority":
-            def _credits_sort_key(aid: str) -> tuple:
-                rec = _accounts.get(aid, {})
-                ac = (rec.get("checkin") or {}).get("account_credits") or {}
-                if ac.get("unlimited"):
-                    return (-999999999, aid)
-                remaining = ac.get("remaining") or 0
-                return (-remaining, aid)
-            ids.sort(key=_credits_sort_key)
+    if _polling_mode == "credit-priority":
+        def _credits_sort_key(aid: str) -> tuple:
+            rec = _accounts.get(aid, {})
+            ac = (rec.get("checkin") or {}).get("account_credits") or {}
+            if ac.get("unlimited"):
+                return (-999999999, aid)
+            remaining = ac.get("remaining") or 0
+            return (-remaining, aid)
 
-        n = len(ids)
-        for i in range(n):
-            idx = (_rotation_cursor + i) % n
-            aid = ids[idx]
-            if aid != _active_account:
-                _rotation_cursor = (idx + 1) % n
-                _active_account = aid
-                _switch_record(_accounts[aid])
-                logger.info("auth: polling switched to account %s (mode=%s)", aid, _polling_mode)
-                return
-        _rotation_cursor = (_rotation_cursor + 1) % n
+        ids.sort(key=_credits_sort_key)
+    return ids
+
+
+def _select_account_locked(
+    excluded: set[str], *, advance: bool
+) -> tuple[str, dict]:
+    global _rotation_cursor
+    ids = _eligible_account_ids_locked(set(excluded or ()))
+    if not ids:
+        return "", {}
+    if _poll_enabled:
+        idx = _rotation_cursor % len(ids)
+        aid = ids[idx]
+        if advance:
+            _rotation_cursor = (idx + 1) % len(ids)
+    else:
+        # Rotation disabled: always prefer the highest-priority eligible
+        # account (first in list order for round-robin, richest for credits).
+        aid = ids[0]
+    with _STORE_LOCK:
+        return aid, dict(_accounts.get(aid) or {})
+
+
+def select_account(
+    exclude_ids: Optional[set[str]] = None,
+    *,
+    advance: bool = True,
+) -> tuple[str, dict]:
+    """Pick one available account snapshot for a new session or failover.
+
+    Selection is computed from the live account pool using the configured
+    strategy on every call.  There is no persisted "active account": only the
+    rotation cursor (scheduling state) is kept.  ``advance=False`` peeks the
+    next account for non-session callers without consuming a rotation slot.
+    """
+    excluded = {str(item) for item in (exclude_ids or set()) if str(item)}
+    with _STORE_LOCK:
+        return _select_account_locked(excluded, advance=advance)
+
+
 def get_settings() -> dict:
     with _STORE_LOCK:
         return {

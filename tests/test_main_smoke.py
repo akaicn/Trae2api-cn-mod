@@ -64,7 +64,6 @@ class CheckinResultTests(unittest.TestCase):
         status = AsyncMock(return_value={"checked_in": True, "credits": 200})
         with (
             patch("src.main.auth.get_accounts_raw", return_value=raw_accounts),
-            patch("src.main.auth.get_active_account_id", return_value="account-1"),
             patch("src.main.trae_client.fetch_checkin_credits_status", new=status),
             patch("src.main.auth.merge_account_checkin", side_effect=lambda _a, d: dict(d)),
         ):
@@ -82,7 +81,6 @@ class CheckinResultTests(unittest.TestCase):
         status = AsyncMock(return_value={"checked_in": True, "credits": 200})
         with (
             patch("src.main.auth.get_accounts_raw", return_value=raw_accounts),
-            patch("src.main.auth.get_active_account_id", return_value="account-1"),
             patch("src.main.trae_client.fetch_checkin_credits_status", new=status),
             patch("src.main.auth.merge_account_checkin", side_effect=lambda _a, d: dict(d)),
         ):
@@ -101,7 +99,6 @@ class CheckinResultTests(unittest.TestCase):
         status = AsyncMock(return_value={"checked_in": True, "credits": 200})
         with (
             patch("src.main.auth.get_accounts_raw", return_value=raw_accounts),
-            patch("src.main.auth.get_active_account_id", return_value="account-1"),
             patch("src.main.trae_client.fetch_checkin_credits_status", new=status),
             patch("src.main.auth.merge_account_checkin", side_effect=lambda _a, d: dict(d)),
             patch("src.main.CONSOLE_ACCOUNT_TTL", 30.0),
@@ -120,13 +117,47 @@ class CheckinResultTests(unittest.TestCase):
         status = AsyncMock(side_effect=RuntimeError("upstream down"))
         with (
             patch("src.main.auth.get_accounts_raw", return_value=raw_accounts),
-            patch("src.main.auth.get_active_account_id", return_value="account-1"),
             patch("src.main.trae_client.fetch_checkin_credits_status", new=status),
         ):
             asyncio.run(main_module.api_checkin_accounts(self._console_request()))
             asyncio.run(main_module.api_checkin_accounts(self._console_request()))
 
         self.assertEqual(status.await_count, 1)
+
+    def test_single_claim_endpoint_uses_requested_account_id(self):
+        from starlette.requests import Request
+
+        body = json.dumps({"account_id": "target-account"}).encode("utf-8")
+
+        async def receive():
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/checkin/claim",
+                "headers": [],
+                "query_string": b"",
+            },
+            receive,
+        )
+        with (
+            patch(
+                "src.main.auth.get_account_record",
+                side_effect=lambda aid: {"token": "tok"} if aid == "target-account" else {},
+            ),
+            patch(
+                "src.main._claim_checkin_account",
+                new=AsyncMock(return_value={"success": True, "id": "target-account"}),
+            ) as claim,
+        ):
+            response = asyncio.run(main_module.api_checkin_claim(request))
+
+        self.assertEqual(
+            json.loads(response.body), {"success": True, "id": "target-account"}
+        )
+        claim.assert_awaited_once_with("target-account")
 
     def test_only_zero_business_code_is_success(self):
         self.assertTrue(_checkin_claim_ok({"code": 0, "message": "success"}))
@@ -270,7 +301,6 @@ class CheckinResultTests(unittest.TestCase):
         raw_accounts = [("account-1", {"token": "test-token"})]
         with (
             patch("src.main.auth.get_accounts_raw", return_value=raw_accounts),
-            patch("src.main.auth.get_active_account_id", return_value="account-1"),
             patch(
                 "src.main.trae_client.fetch_account_credits",
                 new=AsyncMock(side_effect=RuntimeError("general failed")),
@@ -456,7 +486,6 @@ class CheckinResultTests(unittest.TestCase):
             with (
                 patch("src.main.auth.get_accounts_raw", return_value=raw_accounts),
                 patch("src.main.auth.get_account_record", side_effect=lambda aid: dict(records.get(aid, {}))),
-                patch("src.main.auth.get_active_account_id", return_value="acct-0"),
                 patch("src.main.trae_client.fetch_checkin_credits_status", new=status),
                 patch("src.main._fetch_full_credits", new=full),
                 patch("src.main.auth.set_account_checkin"),
@@ -519,7 +548,6 @@ class CheckinResultTests(unittest.TestCase):
             with (
                 patch("src.main.auth.get_accounts_raw", return_value=raw_accounts),
                 patch("src.main.auth.get_account_record", side_effect=lambda aid: dict(records.get(aid, {}))),
-                patch("src.main.auth.get_active_account_id", return_value="acct-0"),
                 patch("src.main.trae_client.fetch_checkin_credits_status", new=status),
                 patch("src.main._fetch_full_credits", new=full),
                 patch("src.main.trae_client.claim_checkin_credits", new=claim),
@@ -858,8 +886,7 @@ class CheckinResultTests(unittest.TestCase):
             with (
                 patch("src.main.auth.get_account_record", return_value=dict(record)),
                 patch("src.main.auth.get_accounts_raw", return_value=raw_accounts),
-                patch("src.main.auth.get_active_account_id", return_value="account-1"),
-                patch("src.main.trae_client.fetch_checkin_credits_status", new=status),
+                    patch("src.main.trae_client.fetch_checkin_credits_status", new=status),
                 patch("src.main._fetch_full_credits", new=full),
                 patch("src.main.auth.set_account_checkin"),
                 patch("src.main.trae_client.claim_checkin_credits", new=claim),
@@ -899,8 +926,7 @@ class CheckinResultTests(unittest.TestCase):
         async def scenario():
             with (
                 patch("src.main.auth.get_accounts_raw", return_value=raw_accounts),
-                patch("src.main.auth.get_active_account_id", return_value="account-1"),
-                patch(
+                    patch(
                     "src.main.trae_client.fetch_checkin_credits_status",
                     new=AsyncMock(side_effect=AssertionError("claim-credits must not query status")),
                 ),
@@ -985,7 +1011,6 @@ class UsageRecordTests(unittest.TestCase):
 
         async def scenario(path):
             with (
-                patch("src.main.auth.get_active_account_id", return_value="selected-account"),
                 patch("src.main.auth.get_user_id", return_value="selected-account"),
                 patch("src.main.auth.get_token", return_value=self._jwt_for_account("selected-account")),
                 patch("src.main._fetch_used_credits", new=AsyncMock(return_value=None)),
@@ -1041,7 +1066,6 @@ class UsageRecordTests(unittest.TestCase):
 
         async def scenario(path):
             with (
-                patch("src.main.auth.get_active_account_id", return_value="acct-1"),
                 patch("src.main.auth.get_user_id", return_value="user-1"),
                 patch("src.main.auth.get_token", return_value="jwt-token"),
                 patch(
@@ -1499,7 +1523,6 @@ class UsageRecordTests(unittest.TestCase):
                     stopped.set()
 
             with (
-                patch("src.main.auth.get_active_account_id", return_value="acct-1"),
                 patch("src.main.auth.get_user_id", return_value="user-1"),
                 patch("src.main.auth.get_token", return_value="jwt-token"),
                 patch("src.main._fetch_used_credits", new=pending_snapshot),
@@ -1590,7 +1613,7 @@ class UsageRecordTests(unittest.TestCase):
             "/api/usage/records",
             "/api/allowlist",
             "/api/model-test",
-            "/api/accounts/switch",
+            "/api/accounts/model-enabled",
             "/api/accounts/remove",
             "/api/polling",
             "/api/stop",
@@ -1617,6 +1640,13 @@ class UsageRecordTests(unittest.TestCase):
         single_account = html[single_start:single_end]
         self.assertNotIn("claim-all", single_account)
         self.assertIn("/api/checkin/claim'", single_account)
+
+    def test_console_overview_sums_credits_across_available_accounts(self):
+        html = main_module._web_login_html()
+        self.assertIn("可用账号通用积分合计", html)
+        self.assertNotIn("当前账号通用积分", html)
+        self.assertNotIn("switchAccount", html)
+        self.assertNotIn("/api/accounts/switch", html)
 
     def test_rendered_console_ships_the_live_refresh_loop(self):
         # The console must keep itself current; every piece of the live loop is
@@ -1916,12 +1946,10 @@ class SessionLeaseTests(unittest.TestCase):
         messages = [{"role": "user", "content": "inspect the workspace"}]
         with (
             patch("src.main.UPSTREAM_MODE", "raw"),
-            patch("src.main.auth.next_polling_account") as rotate,
-            patch("src.main.auth.get_active_account_id", return_value="account-1"),
             patch(
-                "src.main.auth.get_active_account_snapshot",
+                "src.main.auth.select_account",
                 return_value=("account-1", {"token": "first-jwt"}),
-            ),
+            ) as select,
             patch(
                 "src.main.auth.get_account_record",
                 return_value={"token": "first-jwt"},
@@ -1945,8 +1973,8 @@ class SessionLeaseTests(unittest.TestCase):
         self.assertEqual(first["_auth_token"], "first-jwt")
         self.assertEqual(second["_account_id"], "account-1")
         self.assertEqual(second["_auth_token"], "first-jwt")
-        self.assertEqual(rotate.call_count, 1)
-        # The atomic snapshot supplies the credential and avoids a second
+        self.assertEqual(select.call_count, 1)
+        # The selected snapshot supplies the credential and avoids a second
         # mutable account-store read.
         self.assertEqual(account.call_count, 0)
 
@@ -1954,9 +1982,8 @@ class SessionLeaseTests(unittest.TestCase):
         token = UsageRecordTests._jwt_for_account("billing-account")
         with (
             patch("src.main.UPSTREAM_MODE", "raw"),
-            patch("src.main.auth.next_polling_account"),
             patch(
-                "src.main.auth.get_active_account_snapshot",
+                "src.main.auth.select_account",
                 return_value=("store-account", {"token": token}),
             ),
         ):
@@ -1970,18 +1997,17 @@ class SessionLeaseTests(unittest.TestCase):
         self.assertEqual(bound["_billing_id"], "billing-account")
         self.assertEqual(bound["_auth_user_id"], "billing-account")
 
-    def test_inferred_history_rebinds_after_account_switch_but_explicit_session_stays_pinned(self):
+    def test_history_and_explicit_session_stay_pinned_when_pool_rotates(self):
         messages = [{"role": "user", "content": "inspect the workspace"}]
         with (
             patch("src.main.UPSTREAM_MODE", "raw"),
-            patch("src.main.auth.next_polling_account"),
             patch(
-                "src.main.auth.get_active_account_snapshot",
+                "src.main.auth.select_account",
                 side_effect=[
                     ("account-a", {"token": "token-a"}),
                     ("account-b", {"token": "token-b"}),
                 ],
-            ) as snapshot,
+            ) as select,
         ):
             first = main_module._bind_chat_session(messages, {})
             inferred = main_module._bind_chat_session(
@@ -1995,43 +2021,42 @@ class SessionLeaseTests(unittest.TestCase):
 
         self.assertEqual(first["_account_id"], "account-a")
         self.assertEqual(first["_auth_token"], "token-a")
-        self.assertEqual(inferred["_account_id"], "account-b")
-        self.assertEqual(inferred["_auth_token"], "token-b")
-        self.assertEqual(snapshot.call_count, 2)
+        # A full-history replay is the same conversation and must keep its
+        # original lease instead of rotating to the next pool account.
+        self.assertEqual(inferred["_account_id"], "account-a")
+        self.assertEqual(inferred["_auth_token"], "token-a")
+        self.assertEqual(select.call_count, 1)
 
         main_module._CHAT_HISTORY_SESSIONS.clear()
         main_module._UPSTREAM_SESSION_LEASES.clear()
         with (
             patch("src.main.UPSTREAM_MODE", "raw"),
-            patch("src.main.auth.next_polling_account"),
             patch(
-                "src.main.auth.get_active_account_snapshot",
+                "src.main.auth.select_account",
                 side_effect=[
                     ("account-a", {"token": "token-a"}),
+                    ("account-b", {"token": "token-b"}),
                 ],
-            ),
+            ) as select,
         ):
             pinned = main_module._bind_chat_session(
                 messages,
                 {},
                 requested_session_id="terminal-1",
             )
-            with patch(
-                "src.main.auth.get_active_account_snapshot",
-                return_value=("account-b", {"token": "token-b"}),
-            ):
-                continuation = main_module._bind_chat_session(
-                    [
-                        *messages,
-                        {"role": "assistant", "content": "tool requested"},
-                        {"role": "tool", "tool_call_id": "call-1", "content": "done"},
-                    ],
-                    {},
-                    requested_session_id="terminal-1",
-                )
+            continuation = main_module._bind_chat_session(
+                [
+                    *messages,
+                    {"role": "assistant", "content": "tool requested"},
+                    {"role": "tool", "tool_call_id": "call-1", "content": "done"},
+                ],
+                {},
+                requested_session_id="terminal-1",
+            )
 
         self.assertEqual(pinned["_account_id"], "account-a")
         self.assertEqual(continuation["_account_id"], "account-a")
+        self.assertEqual(select.call_count, 1)
 
     def test_idle_session_lease_is_reaped_and_active_stream_is_retained(self):
         main_module._UPSTREAM_SESSION_LEASES["idle"] = main_module._UpstreamSessionLease(

@@ -154,18 +154,8 @@ class OfflineRawChainReplayTests(unittest.TestCase):
                     ),
                     patch.object(
                         main.auth,
-                        "get_active_account_snapshot",
+                        "select_account",
                         return_value=("offline-account", account_record),
-                    ),
-                    patch.object(
-                        main.auth,
-                        "get_polling_status",
-                        return_value={"enabled": False},
-                    ),
-                    patch.object(
-                        main.auth,
-                        "get_active_account_id",
-                        return_value="offline-account",
                     ),
                     patch.object(
                         main.auth,
