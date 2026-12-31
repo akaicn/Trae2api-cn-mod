@@ -1342,6 +1342,26 @@ def _bind_chat_session(
                 account_id = auth.get_active_account_id() or ""
             if account_id and not record:
                 record = auth.get_account_record(account_id)
+            # A model-disabled account must not serve new model requests; pick
+            # another eligible account even when polling is disabled.
+            if account_id and record and not auth._record_model_enabled(record):
+                try:
+                    auth.next_polling_account(
+                        exclude_ids=(
+                            set(trae_solo.cooling_account_ids()) | {str(account_id)}
+                        ),
+                        force=True,
+                    )
+                    alt_id, alt_record = auth.get_active_account_snapshot()
+                    if (
+                        alt_id
+                        and alt_record
+                        and auth._record_model_enabled(alt_record)
+                        and (alt_record.get("token") or "")
+                    ):
+                        account_id, record = str(alt_id), dict(alt_record)
+                except Exception:
+                    pass
             token = str(record.get("token") or "")
             if not token and not account_id:
                 token = str(auth.get_token() or "")
@@ -3073,6 +3093,42 @@ async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] =
     record = auth.get_account_record(account_id) if account_id else {}
     if not token:
         token = str(record.get("token") or "").strip()
+    if account_id and record and not auth._record_model_enabled(record):
+        excluded = set(trae_solo.cooling_account_ids()) | {str(account_id)}
+        try:
+            auth.next_polling_account(exclude_ids=excluded, force=True)
+            alt_id, alt_record = auth.get_active_account_snapshot()
+            alt_record = dict(alt_record or {})
+            if (
+                alt_id
+                and alt_record.get("token")
+                and auth._record_model_enabled(alt_record)
+            ):
+                account_id = str(alt_id)
+                record = alt_record
+                token = str(alt_record.get("token") or "").strip()
+                alt_billing = _account_id_from_token(token) or account_id
+                _rebind_chat_session_account(
+                    str(options.get("session_id") or options.get("sessionId") or ""),
+                    account_id,
+                    alt_billing,
+                    token,
+                    alt_record.get("provider_specific") or {},
+                )
+                options["_account_id"] = account_id
+                options["_billing_id"] = alt_billing
+                options["_auth_user_id"] = alt_billing
+                options["_auth_token"] = token
+            else:
+                raise RuntimeError(
+                    f"account {account_id} is disabled for model requests"
+                )
+        except RuntimeError:
+            raise
+        except Exception:
+            raise RuntimeError(
+                f"account {account_id} is disabled for model requests"
+            )
     if not token:
         raise RuntimeError("No Cloud-IDE-JWT token available")
     user_id = str(record.get("user_id") or account_id or "")
@@ -5413,6 +5469,7 @@ def _cached_checkin_account_snapshot(
         "has_token": bool(record.get("token")),
         "is_active": account_id == auth.get_active_account_id(),
         "is_valid": bool(record.get("token")),
+        "model_enabled": auth._record_model_enabled(record),
         "expires": record.get("expired_at", ""),
         "checked_in": cached.get("checked_in"),
         "credits": cached.get("credits"),

@@ -91,6 +91,20 @@ class RiskControlTests(unittest.TestCase):
         self.assertFalse(err.retryable)
 
 
+class AccountModelToggleSnapshotTests(unittest.TestCase):
+    def test_checkin_snapshot_exposes_model_enabled(self):
+        from src import main as m
+
+        row = m._cached_checkin_account_snapshot(
+            "acct-1", {"token": "tok", "user_id": "acct-1", "model_enabled": False}
+        )
+        self.assertIs(row["model_enabled"], False)
+        row_default = m._cached_checkin_account_snapshot(
+            "acct-2", {"token": "tok", "user_id": "acct-2"}
+        )
+        self.assertIs(row_default["model_enabled"], True)
+
+
 class PollingExcludeTests(unittest.TestCase):
     def test_next_polling_account_skips_excluded_cooling_accounts(self):
         from unittest.mock import patch
