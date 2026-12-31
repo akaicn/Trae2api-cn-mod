@@ -1642,6 +1642,31 @@ class UsageRecordTests(unittest.TestCase):
         self.assertNotIn("claim-all", single_account)
         self.assertIn("/api/checkin/claim'", single_account)
 
+    def test_console_overview_cards_do_not_clip_subtitles(self):
+        html = main_module._web_login_html()
+        # 6 cards stay on one row only when there is enough room; narrower
+        # viewports fold to 3/2 columns before labels start truncating, and
+        # two-line subtitles wrap instead of being ellipsized.
+        self.assertIn(
+            "@media (max-width:1300px){.usage{grid-template-columns:repeat(3,minmax(0,1fr))}}",
+            html,
+        )
+        self.assertIn(
+            "@media (max-width:800px){.usage{grid-template-columns:repeat(2,minmax(0,1fr))}}",
+            html,
+        )
+        self.assertIn("white-space:normal;overflow-wrap:anywhere;text-wrap:balance", html)
+
+    def test_console_overview_uses_live_console_origin_for_api_address(self):
+        html = main_module._web_login_html()
+        # The API address/copy button and header port must follow the actual
+        # console origin, not the legacy hard-coded 8092 port.
+        self.assertNotIn("8092", html)
+        self.assertIn('id="relayBaseUrl"', html)
+        self.assertIn("location.origin + '/v1'", html)
+        self.assertIn("copyText(relayBaseUrl())", html)
+        self.assertIn("' · ' + location.host", html)
+
     def test_console_overview_sums_credits_across_available_accounts(self):
         html = main_module._web_login_html()
         self.assertIn("可用账号通用积分合计", html)
