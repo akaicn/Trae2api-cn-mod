@@ -270,6 +270,11 @@ _USAGE_ENRICH_TASKS: set[asyncio.Task] = set()
 _USAGE_SNAPSHOT_TASKS: set[asyncio.Task] = set()
 _USAGE_ACTIVE_ACCOUNTS: dict[str, int] = {}
 _USAGE_UNSAFE_ACCOUNTS: set[str] = set()
+# Accounts with an in-flight chat request (streaming or non-streaming).
+# Kept separate from _USAGE_ACTIVE_ACCOUNTS because that dict stays occupied
+# while post-response credit enrichment runs. The console uses this for the
+# account-card breathing indicator.
+_ACTIVE_CHAT_ACCOUNTS: dict[str, int] = {}
 _CHECKIN_ACCOUNT_LOCKS: dict[str, asyncio.Lock] = {}
 _CHECKIN_CLAIM_GATE: asyncio.Lock | None = None
 _CHECKIN_CLAIM_GATE_LOOP: asyncio.AbstractEventLoop | None = None
@@ -1719,6 +1724,32 @@ def _credit_snapshot_is_safe(account_id: str) -> bool:
         return account_id not in _USAGE_UNSAFE_ACCOUNTS
 
 
+def _begin_active_chat(account_id: str) -> str:
+    key = str(account_id or "").strip()
+    if not key:
+        return ""
+    with _USAGE_LOCK:
+        _ACTIVE_CHAT_ACCOUNTS[key] = _ACTIVE_CHAT_ACCOUNTS.get(key, 0) + 1
+    return key
+
+
+def _end_active_chat(account_id: str) -> None:
+    key = str(account_id or "").strip()
+    if not key:
+        return
+    with _USAGE_LOCK:
+        active = _ACTIVE_CHAT_ACCOUNTS.get(key, 0)
+        if active <= 1:
+            _ACTIVE_CHAT_ACCOUNTS.pop(key, None)
+        else:
+            _ACTIVE_CHAT_ACCOUNTS[key] = active - 1
+
+
+def _active_chat_account_ids() -> set[str]:
+    with _USAGE_LOCK:
+        return {aid for aid, count in _ACTIVE_CHAT_ACCOUNTS.items() if count > 0}
+
+
 def _spawn_usage_task(
     coro,
     registry: set[asyncio.Task] | None = None,
@@ -1939,6 +1970,9 @@ class _UsageTracker:
             if self._credit_safe
             else None
         )
+        self._active_account_id = _begin_active_chat(
+            str(options.get("_account_id") or "").strip() or self.account_id
+        )
 
     def update(self, usage: Any) -> None:
         self.saw_usage = True
@@ -2000,6 +2034,12 @@ class _UsageTracker:
         self.billing_id = billing_id or self.account_id
         self.token = token or self.token
         self.usage_turn_id = ""
+        next_active_account = (
+            str(options.get("_account_id") or "").strip() or self.account_id
+        )
+        if next_active_account != self._active_account_id:
+            _end_active_chat(self._active_account_id)
+            self._active_account_id = _begin_active_chat(next_active_account)
         self._credit_snapshot_started = bool(
             self.account_id and self.account_id != "default" and self.token
         )
@@ -2014,6 +2054,8 @@ class _UsageTracker:
         if self._finished:
             return
         self._finished = True
+        _end_active_chat(self._active_account_id)
+        self._active_account_id = ""
         final_status = status or self.status or "completed"
         values = self.usage
         explicit_credits = values.get("credits_consumed")
@@ -6317,6 +6359,18 @@ async def api_accounts():
     accounts = auth.list_accounts()
     polling = auth.get_polling_status()
     return JSONResponse({"success": True, "accounts": accounts, "polling": polling})
+
+
+@app.get("/api/accounts/active")
+async def api_accounts_active():
+    """Return pool account ids that currently have an in-flight chat turn."""
+    return JSONResponse(
+        {
+            "success": True,
+            "active_account_ids": sorted(_active_chat_account_ids()),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.post("/api/accounts/remove")

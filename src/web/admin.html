@@ -191,6 +191,19 @@ tbody tr:last-child td{border-bottom:0}
 .acct.model-off .amain{opacity:.72}
 .acct.model-off .arow b{color:#64748b}
 .acct.model-off .credit b{color:#94a3b8}
+/* 正在承载活跃对话的账号：淡淡的呼吸光晕 */
+.acct.is-active{border-color:#c7d2fe;background:#f5f7ff;animation:acctBreathe 2.8s ease-in-out infinite}
+.acct.is-active:hover{border-color:#a5b4fc;background:#f3f6ff}
+.acct.is-active::before{animation:acctBarBreathe 2.8s ease-in-out infinite}
+@keyframes acctBreathe{
+  0%,100%{border-color:#e3e8f5;background:#f7f8fd;box-shadow:0 0 0 0 rgba(79,70,229,0)}
+  50%{border-color:#c7d2fe;background:#f2f5ff;box-shadow:0 0 0 3px rgba(79,70,229,.07),0 4px 14px rgba(79,70,229,.07)}
+}
+@keyframes acctBarBreathe{50%{opacity:.45}}
+@media (prefers-reduced-motion:reduce){
+  .acct.is-active{animation:none;border-color:#c7d2fe;background:#f4f6ff;box-shadow:0 0 0 3px rgba(79,70,229,.07)}
+  .acct.is-active::before{animation:none}
+}
 .ahead{width:36px;height:36px;border-radius:9px;flex:none;margin-top:1px;display:flex;align-items:center;
   justify-content:center;font-weight:700;font-size:14px}
 .ac-ok .ahead{background:#ecfdf5;color:var(--ok)}
@@ -700,7 +713,7 @@ function paintAccounts(d, force) {
       const modelOff = a.model_enabled === false;
       const st = a.is_valid === false ? '<span class="tag bad">失效</span>'
         : checked ? '<span class="tag ok">已签到</span>' : '<span class="tag cool">未签到</span>';
-      return `<div class="acct ac-${sc}${modelOff ? ' model-off' : ''}">
+      return `<div class="acct ac-${sc}${modelOff ? ' model-off' : ''}" data-account-id="${esc(a.id)}">
       <div class="ahead">${ini}</div>
       <div class="amain">
         <div class="arow"><b>${esc(a.label || a.user_id || a.id)}</b>${st}${modelOff ? '<span class="tag off" title="该账号仍正常参与签到，但不会接收模型请求">仅签到</span>' : ''}
@@ -730,6 +743,7 @@ async function loadAccounts(force) {
   catch (e) { $('accounts').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
   rememberCache({ accounts: d });
   paintAccounts(d, force);
+  loadActiveAccounts();
 }
 // A claim grants credits at the entitlement API, which nothing else in the
 // post-claim reload touches; without this pull the 可用积分 card keeps the
@@ -1104,7 +1118,27 @@ function loadAll(btn) {
 // endpoint is throttled server-side by CONSOLE_ACCOUNT_TTL so an idle console
 // does not turn into a steady upstream heartbeat.
 const LIVE_MS = 10000;
+const ACTIVE_MS = 2000;
 let liveOn = true, liveTimer = null, liveAt = 0, liveTick = null;
+let activeTimer = null, activeInflight = false;
+
+async function loadActiveAccounts() {
+  if (activeInflight || document.hidden) return;
+  activeInflight = true;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
+  try {
+    const r = await fetch('/api/accounts/active', { cache: 'no-store', signal: ctrl.signal });
+    if (!r.ok) return;
+    const d = await r.json();
+    const ids = new Set((d.active_account_ids || []).map(String));
+    document.querySelectorAll('#accounts .acct[data-account-id]').forEach((el) => {
+      const on = ids.has(el.dataset.accountId || '');
+      if (el.classList.contains('is-active') !== on) el.classList.toggle('is-active', on);
+    });
+  } catch (e) { /* transient; next tick retries */ }
+  finally { clearTimeout(timer); activeInflight = false; }
+}
 
 async function liveRefresh() {
   if (_inflight > 0) return;               // never stack on a slow request
@@ -1136,15 +1170,18 @@ function startLive() {
   stopLive();
   liveTimer = setInterval(liveRefresh, LIVE_MS);
   liveTick = setInterval(paintLive, 1000);
+  activeTimer = setInterval(loadActiveAccounts, ACTIVE_MS);
+  loadActiveAccounts();
 }
 function stopLive() {
   if (liveTimer) clearInterval(liveTimer);
   if (liveTick) clearInterval(liveTick);
-  liveTimer = liveTick = null;
+  if (activeTimer) clearInterval(activeTimer);
+  liveTimer = liveTick = activeTimer = null;
 }
 // A hidden tab keeps polling in some browsers; re-sync on return so the
 // dashboard is never showing stale numbers when the user looks at it again.
-document.addEventListener('visibilitychange', () => { if (!document.hidden && liveOn) liveRefresh(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && liveOn) { liveRefresh(); loadActiveAccounts(); } });
 
 (async function boot() {
   showView((location.hash || '#/overview').slice(2) || 'overview');

@@ -1615,6 +1615,7 @@ class UsageRecordTests(unittest.TestCase):
             "/api/model-test",
             "/api/accounts/model-enabled",
             "/api/accounts/remove",
+            "/api/accounts/active",
             "/api/polling",
             "/api/stop",
             "/api/web-auth",
@@ -1647,6 +1648,56 @@ class UsageRecordTests(unittest.TestCase):
         self.assertNotIn("当前账号通用积分", html)
         self.assertNotIn("switchAccount", html)
         self.assertNotIn("/api/accounts/switch", html)
+
+    def test_console_account_card_has_active_chat_breathing_state(self):
+        html = main_module._web_login_html()
+        self.assertIn("data-account-id=", html)
+        self.assertIn("is-active", html)
+        self.assertIn("@keyframes acctBreathe", html)
+        self.assertIn("/api/accounts/active", html)
+
+    def test_active_chat_counter_keeps_account_active_until_last_turn_ends(self):
+        main_module._ACTIVE_CHAT_ACCOUNTS.clear()
+        try:
+            main_module._begin_active_chat("acct-1")
+            main_module._begin_active_chat("acct-1")
+            self.assertEqual(main_module._active_chat_account_ids(), {"acct-1"})
+            main_module._end_active_chat("acct-1")
+            self.assertEqual(main_module._active_chat_account_ids(), {"acct-1"})
+            main_module._end_active_chat("acct-1")
+            self.assertEqual(main_module._active_chat_account_ids(), set())
+        finally:
+            main_module._ACTIVE_CHAT_ACCOUNTS.clear()
+
+    def test_active_chat_accounts_follow_tracker_lifecycle_and_rebind(self):
+        main_module._ACTIVE_CHAT_ACCOUNTS.clear()
+        try:
+            async def scenario():
+                with (
+                    patch("src.main.auth.get_account_record", return_value={}),
+                    patch("src.main.auth.get_user_id", return_value=""),
+                    patch("src.main.auth.get_token", return_value=""),
+                    patch("src.main._record_usage"),
+                ):
+                    tracker = main_module._UsageTracker(
+                        "glm-5.3",
+                        "/v1/chat/completions",
+                        True,
+                        {"_account_id": "acct-1", "_auth_token": ""},
+                    )
+                    self.assertEqual(main_module._active_chat_account_ids(), {"acct-1"})
+                    response = await main_module.api_accounts_active()
+                    self.assertEqual(
+                        json.loads(response.body)["active_account_ids"], ["acct-1"]
+                    )
+                    await tracker.rebind({"_account_id": "acct-2", "_auth_token": ""})
+                    self.assertEqual(main_module._active_chat_account_ids(), {"acct-2"})
+                    await tracker.finish("completed")
+                    self.assertEqual(main_module._active_chat_account_ids(), set())
+
+            asyncio.run(scenario())
+        finally:
+            main_module._ACTIVE_CHAT_ACCOUNTS.clear()
 
     def test_rendered_console_ships_the_live_refresh_loop(self):
         # The console must keep itself current; every piece of the live loop is
