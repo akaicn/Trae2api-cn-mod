@@ -80,9 +80,12 @@ from .auth_helper import (
     render as _render_auth_helper,
 )
 from .model_limits import (
+    MULTIMODAL_FALLBACK_ORDER,
     clamp_max_completion_tokens,
+    configured_multimodal_model,
     descriptor_max_context,
     descriptor_max_profile,
+    descriptor_multimodal,
     descriptor_supports_max_mode,
 )
 from .stats_agg import stats_agg
@@ -1567,6 +1570,8 @@ def _usage_values(usage: Any) -> dict[str, Any]:
             "prompt_tokens": 0,
             "completion_tokens": 0,
             "total_tokens": 0,
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
             "credits_consumed": None,
         }
     prompt = _first_number(
@@ -1601,10 +1606,38 @@ def _usage_values(usage: Any) -> dict[str, Any]:
             "credits_float",
         )
     source = usage.get("credits_source") if isinstance(usage, Mapping) else None
+    prompt_details = (
+        usage.get("prompt_tokens_details")
+        or usage.get("input_tokens_details")
+        or {}
+    )
+    prompt_details = prompt_details if isinstance(prompt_details, Mapping) else {}
+    cached_tokens = _first_number(
+        prompt_details, "cached_tokens", "cache_read_tokens", "cache_read_input_tokens"
+    )
+    if cached_tokens is None:
+        cached_tokens = _first_number(
+            usage, "cached_tokens", "cache_read_tokens", "cache_read_input_tokens"
+        )
+    cache_write_tokens = _first_number(
+        prompt_details,
+        "cache_write_tokens",
+        "cache_creation_tokens",
+        "cache_creation_input_tokens",
+    )
+    if cache_write_tokens is None:
+        cache_write_tokens = _first_number(
+            usage,
+            "cache_write_tokens",
+            "cache_creation_tokens",
+            "cache_creation_input_tokens",
+        )
     return {
         "prompt_tokens": int(prompt),
         "completion_tokens": int(completion),
         "total_tokens": int(total),
+        "cached_tokens": int(cached_tokens or 0),
+        "cache_write_tokens": int(cache_write_tokens or 0),
         "credits_consumed": credits,
         "credits_source": str(source) if source else None,
     }
@@ -1806,6 +1839,39 @@ async def _enrich_usage_credits(
         _end_credit_snapshot(account_id)
 
 
+def _usage_thinking_summary(options: Optional[Mapping[str, Any]]) -> Any:
+    options = options or {}
+    raw = options.get("thinking")
+    if isinstance(raw, Mapping):
+        out: dict[str, Any] = {}
+        for key in ("type", "effort", "level", "budget_tokens", "budgetTokens"):
+            if raw.get(key) not in (None, ""):
+                out[key] = raw.get(key)
+        if raw.get("enabled") is not None:
+            out["enabled"] = bool(raw.get("enabled"))
+        return out or None
+    if raw in (None, ""):
+        return None
+    if isinstance(raw, bool):
+        return {"enabled": raw}
+    return {"value": str(raw)[:80]}
+
+
+def _requested_max_mode(options: Optional[Mapping[str, Any]]) -> bool:
+    options = options or {}
+    requested: Optional[bool] = None
+    for key in ("trae_max_mode", "max_mode"):
+        if key in options:
+            requested = _truthy(options.get(key))
+            break
+    if requested is None:
+        try:
+            requested = bool(auth.get_max_mode_settings().get("enabled"))
+        except Exception:
+            requested = False
+    return bool(requested)
+
+
 class _UsageTracker:
     def __init__(
         self,
@@ -1854,6 +1920,21 @@ class _UsageTracker:
         self.status = "in_progress"
         self.truncated_suspect = False
         self.out_chars: int | None = None
+        self.requested_model = str(options.get("_requested_model") or model)
+        self.reasoning_effort_requested = reasoning_effort.requested_level(options) or ""
+        self.reasoning_effort_applied = ""
+        self.thinking = _usage_thinking_summary(options)
+        self.max_mode_requested = _requested_max_mode(options)
+        self.max_mode_applied = False
+        self.max_context_tokens: int | None = None
+        self.tools_requested = bool(
+            options.get("tools")
+            or options.get("tool_choice")
+            or options.get("_tool_protocol_requested")
+        )
+        self.tool_used = False
+        self.tool_calls_returned = False
+        self.multimodal_switch: dict[str, Any] | None = None
         self._finished = False
         self._credit_snapshot_started = bool(
             self.account_id and self.account_id != "default" and self.token
@@ -1965,6 +2046,19 @@ class _UsageTracker:
             tokens_source="upstream" if self.saw_usage else "unknown",
             truncated_suspect=self.truncated_suspect,
             out_chars=self.out_chars,
+            cached_tokens=int(values.get("cached_tokens") or 0),
+            cache_write_tokens=int(values.get("cache_write_tokens") or 0),
+            requested_model=self.requested_model,
+            reasoning_effort_requested=self.reasoning_effort_requested,
+            reasoning_effort_applied=self.reasoning_effort_applied,
+            thinking=self.thinking,
+            max_mode_requested=self.max_mode_requested,
+            max_mode_applied=self.max_mode_applied,
+            max_context_tokens=self.max_context_tokens,
+            tools_requested=self.tools_requested,
+            tool_used=self.tool_used,
+            tool_calls_returned=self.tool_calls_returned,
+            multimodal_switch=self.multimodal_switch,
         )
         if explicit_credits is not None:
             try:
@@ -2954,6 +3048,16 @@ async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] =
             raw_model_name,
             max_profile.get("context"),
         )
+    tracker = _USAGE_TRACKER.get()
+    if tracker is not None:
+        tracker.requested_model = tracker.requested_model or model
+        tracker.reasoning_effort_requested = requested_effort or ""
+        tracker.reasoning_effort_applied = effort_level or ""
+        tracker.max_mode_applied = bool(max_profile)
+        tracker.max_context_tokens = (
+            int(max_profile.get("context") or 0) if max_profile else None
+        )
+        tracker.tools_requested = _tool_protocol_requested(options, messages)
     body = trae_solo.build_solo_body(
         messages,
         model,
@@ -3049,6 +3153,9 @@ async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] =
                                 )
                             raw_calls = data.get("tool_calls")
                             if isinstance(raw_calls, list) and raw_calls:
+                                if tracker is not None:
+                                    tracker.tool_calls_returned = True
+                                    tracker.tool_used = True
                                 for delta in accumulator.add(raw_calls):
                                     tool_chunk_count += 1
                                     yield openai_chunk(
@@ -3183,6 +3290,9 @@ async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] =
                 )
         if accumulator.has_calls:
             final_reason = "tool_calls"
+            if tracker is not None:
+                tracker.tool_calls_returned = True
+                tracker.tool_used = True
         _flag_solo_truncation(
             request_id,
             model,
@@ -3260,6 +3370,77 @@ def _normalize_usage_record(record: Mapping[str, Any]) -> dict[str, Any]:
                 if isinstance(record.get("out_chars"), (int, float))
                 else None
             ),
+            "cached_tokens": int(values.get("cached_tokens") or record.get("cached_tokens") or 0),
+            "cache_write_tokens": int(
+                values.get("cache_write_tokens")
+                or record.get("cache_write_tokens")
+                or 0
+            ),
+            "requested_model": str(record.get("requested_model") or record.get("model") or "auto"),
+            "reasoning_effort": (
+                str(
+                    record.get("requested_reasoning_effort")
+                    or record.get("reasoning_effort_requested")
+                    or record.get("reasoning_effort")
+                ).strip()
+                if (
+                    record.get("requested_reasoning_effort")
+                    or record.get("reasoning_effort_requested")
+                    or record.get("reasoning_effort")
+                ) not in (None, "")
+                else None
+            ),
+            "reasoning_effort_applied": (
+                str(record.get("reasoning_effort_applied")).strip()
+                if record.get("reasoning_effort_applied") not in (None, "")
+                else None
+            ),
+            "thinking": record.get("thinking"),
+            "max_mode_requested": (
+                bool(record.get("max_mode_requested"))
+                if "max_mode_requested" in record and record.get("max_mode_requested") is not None
+                else None
+            ),
+            "max_mode_applied": (
+                bool(record.get("max_mode_applied"))
+                if "max_mode_applied" in record and record.get("max_mode_applied") is not None
+                else None
+            ),
+            "max_mode_enabled": (
+                bool(record.get("max_mode_enabled"))
+                if "max_mode_enabled" in record and record.get("max_mode_enabled") is not None
+                else None
+            ),
+            "max_context_tokens": _number_value(record.get("max_context_tokens")),
+            "context_mode_requested": (
+                "max_1m" if record.get("max_mode_requested") else "standard"
+                if "max_mode_requested" in record
+                else None
+            ),
+            "context_mode_actual": (
+                "max_1m" if record.get("max_mode_applied") else "standard"
+                if "max_mode_applied" in record
+                else None
+            ),
+            "tools_requested": (
+                bool(record.get("tools_requested"))
+                if "tools_requested" in record and record.get("tools_requested") is not None
+                else None
+            ),
+            "tool_used": (
+                bool(record.get("tool_used"))
+                if "tool_used" in record and record.get("tool_used") is not None
+                else None
+            ),
+            "tool_calls_returned": (
+                bool(record.get("tool_calls_returned"))
+                if "tool_calls_returned" in record and record.get("tool_calls_returned") is not None
+                else None
+            ),
+            "tool_called": bool(
+                record.get("tool_used") or record.get("tool_calls_returned")
+            ),
+            "multimodal_switch": record.get("multimodal_switch"),
             "timestamp": _number_value(record.get("timestamp")) or 0,
         }
     )
@@ -3322,6 +3503,19 @@ def _record_usage(
     tokens_source: str = "upstream",
     truncated_suspect: bool = False,
     out_chars: int | None = None,
+    cached_tokens: int = 0,
+    cache_write_tokens: int = 0,
+    requested_model: str = "",
+    reasoning_effort_requested: str = "",
+    reasoning_effort_applied: str = "",
+    thinking: Any = None,
+    max_mode_requested: bool | None = None,
+    max_mode_applied: bool | None = None,
+    max_context_tokens: int | None = None,
+    tools_requested: bool | None = None,
+    tool_used: bool | None = None,
+    tool_calls_returned: bool | None = None,
+    multimodal_switch: Any = None,
 ) -> dict[str, Any]:
     """Record one API request (newest first) and persist it independently."""
     global _USAGE_HISTORY
@@ -3329,9 +3523,12 @@ def _record_usage(
         {
             "account_id": account_id,
             "model": model,
+            "requested_model": requested_model or model,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
+            "cached_tokens": cached_tokens,
+            "cache_write_tokens": cache_write_tokens,
             "tokens_source": tokens_source,
             "credits_consumed": credits_consumed,
             "credits_source": credits_source,
@@ -3343,6 +3540,18 @@ def _record_usage(
             "ttfb_ms": ttfb_ms,
             "truncated_suspect": truncated_suspect,
             "out_chars": out_chars,
+            "reasoning_effort": reasoning_effort_requested or None,
+            "requested_reasoning_effort": reasoning_effort_requested or None,
+            "reasoning_effort_applied": reasoning_effort_applied or None,
+            "thinking": thinking,
+            "max_mode_requested": max_mode_requested,
+            "max_mode_applied": max_mode_applied,
+            "max_mode_enabled": max_mode_applied,
+            "max_context_tokens": max_context_tokens,
+            "tools_requested": tools_requested,
+            "tool_used": tool_used,
+            "tool_calls_returned": tool_calls_returned,
+            "multimodal_switch": multimodal_switch,
             "timestamp": time.time(),
         }
     )
@@ -3539,9 +3748,137 @@ def _apply_task_model_routing(
     return effective, options
 
 
+def _catalog_multimodal_state(model: str) -> Optional[bool]:
+    """Live image capability for one model (None when unknown)."""
+    descriptor = trae_solo.descriptor_for_model(model)
+    if isinstance(descriptor, Mapping):
+        state = descriptor_multimodal(descriptor)
+        if state is not None:
+            return state
+    key = str(model or "").strip().lower()
+    for entry in trae_solo.cached_models():
+        if not isinstance(entry, Mapping):
+            continue
+        if str(entry.get("id") or "").strip().lower() != key:
+            continue
+        value = entry.get("multimodal")
+        if isinstance(value, bool):
+            return value
+    return None
+
+
+async def _ensure_multimodal_catalog(options: Mapping[str, Any]) -> None:
+    if trae_solo.cached_models():
+        return
+    token = str(
+        options.get("_auth_token") or ""
+    ).strip() or str(auth.get_token() or "").strip()
+    if not token:
+        return
+    user_id = str(
+        options.get("_auth_user_id")
+        or options.get("_billing_id")
+        or options.get("_account_id")
+        or ""
+    ).strip()
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            await trae_solo.get_models(client, token, user_id, force=False)
+    except Exception as exc:  # noqa: BLE001 - best-effort capability lookup
+        logger.info("multimodal catalog lookup failed: %s", exc)
+
+
+def _multimodal_fallback_model(model: str) -> str:
+    """Pick a vision-capable model from the live catalog."""
+    available: dict[str, str] = {}
+    for entry in trae_solo.cached_models():
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("multimodal") is not True:
+            continue
+        name = str(entry.get("id") or "").strip()
+        if name:
+            available[name.casefold()] = name
+    candidates: list[str] = []
+    override = configured_multimodal_model()
+    if override:
+        if override.casefold() in available:
+            candidates.append(available[override.casefold()])
+        elif _catalog_multimodal_state(override) is True:
+            candidates.append(override)
+    for name in MULTIMODAL_FALLBACK_ORDER:
+        key = str(name).strip().casefold()
+        if key in available and available[key] not in candidates:
+            candidates.append(available[key])
+    for name in sorted(available.values()):
+        if name not in candidates:
+            candidates.append(name)
+    for candidate in candidates:
+        if candidate and candidate.casefold() != str(model or "").strip().casefold():
+            return candidate
+    return ""
+
+
+def _apply_multimodal_switch(
+    messages: Any,
+    model: str,
+    options: dict,
+    *,
+    explicit_request: bool,
+) -> str:
+    """Re-point an automatic image request to a vision-capable model."""
+    if not images.messages_have_images(messages):
+        return model
+    if _catalog_multimodal_state(model) is True:
+        return model
+    if explicit_request:
+        explicit_switch = str(
+            os.environ.get("TRAE_MULTIMODAL_AUTO_SWITCH_EXPLICIT", "")
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        if not explicit_switch:
+            logger.info("image request keeps explicitly selected model=%s", model)
+            return model
+    if str(os.environ.get("TRAE_MULTIMODAL_AUTO_SWITCH", "1")).strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        return model
+    fallback = _multimodal_fallback_model(model)
+    if not fallback:
+        logger.warning(
+            "image request kept on non-multimodal model=%s (no multimodal model available)",
+            model,
+        )
+        return model
+    logger.info("image request re-pointed model=%s -> %s", model, fallback)
+    options["_multimodal_switch"] = {"from": model, "to": fallback}
+    return fallback
+
+
 async def _dispatch_chat(messages, model, stream: bool, options: Optional[dict] = None):
+    requested_model = str(model or "").strip()
+    automatic_request = _task_model_is_automatic(requested_model)
     options = dict(options or {})
     model, options = _apply_task_model_routing(messages, model, options)
+    if images.messages_have_images(messages):
+        await _ensure_multimodal_catalog(options)
+        model = _apply_multimodal_switch(
+            messages,
+            model,
+            options,
+            explicit_request=(
+                bool(requested_model)
+                and not automatic_request
+                and not options.get("_task_model_routed")
+            ),
+        )
+        if options.get("_multimodal_switch"):
+            tracker = _USAGE_TRACKER.get()
+            if tracker is not None:
+                tracker.model = model
+                tracker.multimodal_switch = dict(options["_multimodal_switch"])
     logger.info(
         "dispatch start model=%s stream=%s messages=%d last_role=%s last_chars=%d "
         "tools=%s session=%s",

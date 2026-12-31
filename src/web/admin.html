@@ -393,8 +393,8 @@ tbody tr:last-child td{border-bottom:0}
     <div class="card">
       <div class="tablewrap">
         <table>
-          <thead><tr><th>时间</th><th>模型</th><th>端点</th><th>状态</th><th>输入</th><th>输出</th><th>积分</th><th>首字</th><th>总耗时</th></tr></thead>
-          <tbody id="logBody"><tr><td colspan="9" class="empty">加载中…</td></tr></tbody>
+          <thead><tr><th>时间</th><th>模型</th><th>端点</th><th>状态</th><th>输入</th><th>输出</th><th>特性</th><th>积分</th><th>首字</th><th>总耗时</th></tr></thead>
+          <tbody id="logBody"><tr><td colspan="10" class="empty">加载中…</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -897,6 +897,14 @@ async function loadUsage(force) {
     $('logBody').innerHTML = rows.length ? rows.map((r) => {
       const st = String(r.status || '').toLowerCase();
       const ok = st === 'completed' || st === 'ok' || st === '';
+      const feats = [];
+      if (r.requested_model && r.requested_model !== r.model) feats.push(`${r.requested_model}→${r.model}`);
+      if (r.reasoning_effort) feats.push('思考:' + (r.reasoning_effort_applied || r.reasoning_effort + '(未生效)'));
+      if (r.max_mode_applied) feats.push('1M');
+      else if (r.max_mode_requested) feats.push('1M未生效');
+      if (r.tools_requested) feats.push(r.tool_calls_returned ? '工具✓' : '工具-');
+      if (r.cached_tokens) feats.push('缓存' + fmtTok(r.cached_tokens));
+      if (r.multimodal_switch && r.multimodal_switch.to) feats.push('切模型:' + r.multimodal_switch.to);
       return `<tr>
         <td class="mono">${fmtTime(r.timestamp)}</td>
         <td class="mono">${esc(r.model || '–')}</td>
@@ -904,12 +912,13 @@ async function loadUsage(force) {
         <td>${ok ? '<span class="badge ok">完成</span>' : '<span class="badge bad">' + esc(r.status) + '</span>'}${r.truncated_suspect ? ' <span class="tag bad" title="长回复的最后一句停在词中间而非句号收尾，上游报 finish_reason=stop。上游计费 token 与实际收到的字数一致，即上游生成侧提前停笔，不是中转丢内容">结尾未完</span>' : ''}</td>
         <td class="mono"${r.out_chars != null ? ` title="收到内容 ${r.out_chars} 字（不含思考）"` : ''}>${fmtTok(r.prompt_tokens)}</td>
         <td class="mono">${fmtTok(r.completion_tokens)}</td>
+        <td class="mono">${esc(feats.join(' · ') || '–')}</td>
         <td class="mono">${r.credits_consumed != null ? '≈' + n2(r.credits_consumed) : '–'}</td>
         <td class="mono">${fmtDur(r.ttfb_ms)}</td>
         <td class="mono">${fmtDur(r.duration_ms)}</td>
       </tr>`;
-    }).join('') : '<tr><td colspan="9" class="empty">暂无记录 · 发起一次 /v1/chat/completions 后再来看</td></tr>';
-  } catch (e) { $('logBody').innerHTML = `<tr><td colspan="9" class="empty">${esc(e.message)}</td></tr>`; }
+    }).join('') : '<tr><td colspan="10" class="empty">暂无记录 · 发起一次 /v1/chat/completions 后再来看</td></tr>';
+  } catch (e) { $('logBody').innerHTML = `<tr><td colspan="10" class="empty">${esc(e.message)}</td></tr>`; }
   finally { if (btn) busy(btn, false); }
 }
 

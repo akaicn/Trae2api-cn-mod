@@ -150,6 +150,68 @@ def build_headers(
     }
 
 
+def _image_input_id(part: Mapping[str, Any]) -> str:
+    """Return the ``image_id`` value accepted by create_agent_task.
+
+    Live probing shows the Agent protocol accepts a base64 data URL directly
+    in ``user_input.messages[*].image_id``; no separate TOS upload is needed.
+    Remote http(s) URLs are passed through unchanged.
+    """
+    converted = images.to_renderer_block(part)
+    if not converted:
+        return ""
+    value = converted.get("value")
+    value = value if isinstance(value, Mapping) else {}
+    mime = str(value.get("mimeType") or "image/png").strip() or "image/png"
+    data = str(value.get("data") or "").strip()
+    if not data:
+        return ""
+    if mime == "url" or data.startswith(("http://", "https://", "data:")):
+        return data
+    return f"data:{mime};base64,{data}"
+
+
+def _user_input_messages(messages: Any) -> list[dict[str, Any]]:
+    """Build the Agent ``user_input.messages`` parts (text + images)."""
+    parts: list[dict[str, Any]] = []
+    last_user_text = ""
+    image_parts: list[dict[str, Any]] = []
+    for message in messages or []:
+        if not isinstance(message, Mapping):
+            continue
+        role = str(message.get("role") or "user").strip().lower()
+        content = message.get("content")
+        if isinstance(content, str):
+            if role == "user":
+                last_user_text = content
+            continue
+        if not isinstance(content, list):
+            continue
+        texts: list[str] = []
+        for part in content:
+            if not isinstance(part, Mapping):
+                continue
+            part_type = str(part.get("type") or "").strip().lower()
+            if part_type in {"image_url", "input_image", "image"} or images.is_image_part(part):
+                image_id = _image_input_id(part)
+                if image_id:
+                    image_parts.append({"type": "image", "image_id": image_id})
+                continue
+            value = part.get("text")
+            if value is None:
+                value = part.get("text_content")
+            if value is None:
+                value = part.get("content")
+            if value is not None:
+                texts.append(str(value))
+        if role == "user" and texts:
+            last_user_text = "\n".join(texts)
+    if last_user_text:
+        parts.append({"type": "text", "text_content": last_user_text})
+    parts.extend(image_parts)
+    return parts
+
+
 def _flatten_messages(messages: Any) -> tuple[str, str]:
     """Serialize OpenAI messages into the single task prompt.
 
@@ -383,7 +445,7 @@ def build_task_body(
         "query": "",
         "user_input": {
             "id": uuid.uuid4().hex[:24],
-            "messages": [],
+            "messages": _user_input_messages(messages),
             "query": "",
         },
         "history_id_list": [],
