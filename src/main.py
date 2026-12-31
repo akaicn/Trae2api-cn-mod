@@ -6287,19 +6287,49 @@ async def api_accounts_remove(request: Request):
 
 @app.post("/api/settings")
 async def api_settings(request: Request):
+    global WEB_BASE, CHECKIN_INTERVAL
     try:
         body = await request.json()
     except Exception:
         return JSONResponse({"success": False, "error": "Invalid JSON body"}, status_code=400)
-    web_base_url = (body.get("web_base_url") or "").strip()
+    if not isinstance(body, dict):
+        return JSONResponse({"success": False, "error": "JSON body must be an object"}, status_code=400)
+    web_base_url = str(body.get("web_base_url") or body.get("base_url") or "").strip()
     relay_port = body.get("relay_port") or body.get("port") or 0
     try:
         relay_port = int(relay_port)
     except (TypeError, ValueError):
         relay_port = 0
-    if not web_base_url and not relay_port:
+    changed = False
+    if web_base_url or relay_port:
+        auth.set_relay_settings(web_base_url=web_base_url, port=relay_port)
+        if web_base_url:
+            WEB_BASE = web_base_url.rstrip("/")
+        changed = True
+    if body.get("checkin_interval") not in (None, ""):
+        try:
+            interval = float(body.get("checkin_interval"))
+        except (TypeError, ValueError):
+            interval = 0.0
+        if interval <= 0:
+            return JSONResponse(
+                {"success": False, "error": "checkin_interval must be a positive number"},
+                status_code=400,
+            )
+        CHECKIN_INTERVAL = interval
+        try:
+            auth._write_env_values(
+                {
+                    "TRAE_CHECKIN_INTERVAL_SECONDS": (
+                        str(int(interval)) if interval.is_integer() else str(interval)
+                    )
+                }
+            )
+        except Exception as exc:
+            logger.warning("could not persist checkin interval: %s", exc)
+        changed = True
+    if not changed:
         return JSONResponse({"success": False, "error": "nothing to update"}, status_code=400)
-    auth.set_relay_settings(web_base_url=web_base_url, port=relay_port)
     return JSONResponse({"success": True, "note": "端口变更需重启容器生效"})
 
 

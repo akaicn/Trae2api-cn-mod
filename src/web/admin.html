@@ -987,10 +987,16 @@ async function saveSettings(btn) {
   busy(btn, true);
   try {
     const mode = (document.querySelector('input[name=pollMode]:checked') || {}).value || 'round-robin';
-    await post('/api/settings', {
-      checkin_interval: parseInt($('setCheckinInterval').value, 10) || undefined,
-      base_url: $('setBaseUrl').value.trim() || undefined,
-    });
+    const settingsPayload = {};
+    const checkinInterval = parseInt($('setCheckinInterval').value, 10);
+    if (Number.isFinite(checkinInterval) && checkinInterval > 0) {
+      settingsPayload.checkin_interval = checkinInterval;
+    }
+    const customBaseUrl = $('setBaseUrl').value.trim();
+    if (customBaseUrl) settingsPayload.web_base_url = customBaseUrl;
+    if (Object.keys(settingsPayload).length) {
+      await post('/api/settings', settingsPayload);
+    }
     await post('/api/polling', { enabled: $('pollEnabled').checked, mode: mode });
     await post('/api/auto-checkin', {
       enabled: $('autoCheckinEnabled').checked,
