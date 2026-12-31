@@ -99,6 +99,15 @@ class CooldownProbeTests(unittest.TestCase):
             cooling, _, _ = _run(trae_solo.account_cooling("acct"))
         self.assertFalse(cooling)
 
+    def test_risk_cooldown_does_not_allow_probe(self):
+        _reset()
+        _run(trae_solo.cool_account("risk-acct", "risk", "ABNORMAL_ACCOUNT_LIMIT"))
+        first = _run(trae_solo.account_cooling("risk-acct"))
+        second = _run(trae_solo.account_cooling("risk-acct"))
+        self.assertTrue(first[0])
+        self.assertTrue(second[0])
+        self.assertIn("risk-acct", trae_solo.cooling_account_ids())
+
     def test_status_snapshot(self):
         status = trae_solo.cooldown_status("acct")
         self.assertFalse(status["cooling"])

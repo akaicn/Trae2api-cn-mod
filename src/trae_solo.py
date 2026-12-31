@@ -745,7 +745,7 @@ _COOLDOWN_SECONDS = {
 # One probe per interval is allowed through; a successful probe unfreezes the
 # account immediately.
 _COOLDOWN_PROBE_INTERVAL = 20.0
-_account_cooldown: dict[str, tuple[float, str]] = {}
+_account_cooldown: dict[str, tuple[float, str, str]] = {}
 _account_probe_at: dict[str, float] = {}
 _cooldown_lock = asyncio.Lock()
 
@@ -786,12 +786,16 @@ async def account_cooling(account_id: str) -> tuple[bool, float, str]:
         entry = _account_cooldown.get(key)
         if entry is None:
             return False, 0.0, ""
-        until, reason = entry
+        until, reason, kind = entry
         left = until - time.monotonic()
         if left <= 0:
             _account_cooldown.pop(key, None)
             _account_probe_at.pop(key, None)
             return False, 0.0, ""
+        if kind == "risk":
+            # Risk-control rejections are account/device scoped and not a
+            # transient capacity limit; never probe them every 20 seconds.
+            return True, left, reason
         now = time.monotonic()
         if now - _account_probe_at.get(key, 0.0) >= _COOLDOWN_PROBE_INTERVAL:
             _account_probe_at[key] = now
@@ -800,6 +804,16 @@ async def account_cooling(account_id: str) -> tuple[bool, float, str]:
             )
             return False, 0.0, ""
         return True, left, reason
+
+
+def cooling_account_ids() -> set[str]:
+    """Return account ids currently inside a cooldown window (sync view)."""
+    now = time.monotonic()
+    return {
+        account_id
+        for account_id, entry in list(_account_cooldown.items())
+        if entry and entry[0] > now
+    }
 
 
 async def cool_account(account_id: str, kind: str, detail: str = "") -> None:
@@ -816,7 +830,7 @@ async def cool_account(account_id: str, kind: str, detail: str = "") -> None:
     else:
         seconds = _COOLDOWN_SECONDS.get(kind, _COOLDOWN_SECONDS["error"])
     async with _cooldown_lock:
-        _account_cooldown[key] = (time.monotonic() + seconds, detail or kind)
+        _account_cooldown[key] = (time.monotonic() + seconds, detail or kind, kind)
     logger.warning(
         "account %s cooling %ss (%s) %s", key, seconds, kind, detail
     )
@@ -836,14 +850,16 @@ def cooldown_status(account_id: str) -> dict[str, Any]:
     entry = _account_cooldown.get(key)
     if entry is None:
         return {"account_id": key, "cooling": False, "seconds_left": 0, "reason": ""}
-    left = max(0, entry[0] - time.monotonic())
+    until, reason, kind = entry
+    left = max(0, until - time.monotonic())
     if left <= 0:
         return {"account_id": key, "cooling": False, "seconds_left": 0, "reason": ""}
     return {
         "account_id": key,
         "cooling": True,
         "seconds_left": int(left),
-        "reason": entry[1],
+        "reason": reason,
+        "kind": kind,
     }
 
 

@@ -1168,12 +1168,21 @@ def get_polling_status() -> dict:
         }
 
 
-def next_polling_account() -> None:
+def next_polling_account(
+    exclude_ids: Optional[set[str]] = None,
+    *,
+    force: bool = False,
+) -> None:
     global _active_account, _rotation_cursor
-    if not _poll_enabled:
+    if not _poll_enabled and not force:
         return
+    excluded = {str(item) for item in (exclude_ids or set()) if str(item)}
     with _STORE_LOCK:
-        ids = [aid for aid, rec in _accounts.items() if _record_model_eligible(rec)]
+        ids = [
+            aid
+            for aid, rec in _accounts.items()
+            if _record_model_eligible(rec) and aid not in excluded
+        ]
         if not ids:
             return
 

@@ -1313,8 +1313,13 @@ def _bind_chat_session(
                 "direct",
                 "web",
                 "auto",
+                "solo",
+                "solo-lite",
+                "llm_utils_chat",
             ):
-                auth.next_polling_account()
+                auth.next_polling_account(
+                    exclude_ids=trae_solo.cooling_account_ids()
+                )
             # Read the selected id and its credential record as one snapshot.
             # Separate getter calls can race an account rotation and bind an
             # account id to a different account's token.
@@ -2985,6 +2990,59 @@ def _solo_max_profile(
     return descriptor_max_profile(descriptor)
 
 
+async def _solo_next_risk_options(
+    options: Optional[Mapping[str, Any]], account_id: str
+) -> Optional[dict[str, Any]]:
+    """Pick one alternate non-cooling account after a risk-control rejection."""
+    next_options = dict(options or {})
+    excluded = set(trae_solo.cooling_account_ids()) | {str(account_id or "")}
+    try:
+        auth.next_polling_account(exclude_ids=excluded, force=True)
+    except Exception:
+        return None
+    new_account_id, record = auth.get_active_account_snapshot()
+    record = dict(record or {})
+    if not new_account_id or new_account_id == account_id:
+        return None
+    if new_account_id in trae_solo.cooling_account_ids():
+        return None
+    token = str(record.get("token") or "").strip()
+    if not token:
+        return None
+    billing_id = _account_id_from_token(token) or new_account_id
+    provider_specific = (
+        record.get("provider_specific") or record.get("providerSpecificData") or {}
+    )
+    next_options.update(
+        {
+            "_account_id": new_account_id,
+            "_billing_id": billing_id,
+            "_auth_user_id": billing_id,
+            "_auth_token": token,
+            "provider_specific": (
+                dict(provider_specific)
+                if isinstance(provider_specific, Mapping)
+                else {}
+            ),
+            "_solo_risk_retried": True,
+        }
+    )
+    tracker = _USAGE_TRACKER.get()
+    if tracker is not None:
+        try:
+            await tracker.rebind(next_options)
+        except Exception:
+            pass
+    _rebind_chat_session_account(
+        str(next_options.get("session_id") or next_options.get("sessionId") or ""),
+        new_account_id,
+        billing_id,
+        token,
+        next_options.get("provider_specific") or {},
+    )
+    return next_options
+
+
 async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] = None):
     """SOLO ``llm_utils_chat`` channel: native tools and structured tool_calls.
 
@@ -3233,6 +3291,35 @@ async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] =
                             request_id,
                             str(exc)[:200],
                         )
+                    if (
+                        kind == "risk"
+                        and not options.get("_solo_risk_retried")
+                        and not (chunk_count or tool_chunk_count or reasoning_chars)
+                    ):
+                        retry_options = await _solo_next_risk_options(
+                            options, account_id
+                        )
+                        if retry_options:
+                            logger.warning(
+                                "solo risk control, retrying stream once on account=%s",
+                                retry_options.get("_account_id"),
+                            )
+                            try:
+                                retry_response = await run_solo_chat(
+                                    messages, model, True, retry_options
+                                )
+                                retry_iter = getattr(
+                                    retry_response, "body_iterator", None
+                                )
+                                if retry_iter is not None:
+                                    async for retry_chunk in retry_iter:
+                                        yield retry_chunk
+                                    stream_status = "completed"
+                                    return
+                            except Exception as retry_exc:
+                                logger.warning(
+                                    "solo risk retry failed: %s", retry_exc
+                                )
                     raise
                 except Exception:
                     stream_status = "error"
@@ -3315,6 +3402,18 @@ async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] =
         _track_usage_from_result(result, model)
         await release()
         return JSONResponse(content=result)
+    except trae_solo.SoloUpstreamError as exc:
+        kind = trae_solo.cooldown_kind_for(exc)
+        if kind:
+            await trae_solo.cool_account(account_id, kind, str(exc)[:200])
+        else:
+            logger.warning(
+                "solo transient failure not cooling account id=%s error=%s",
+                request_id,
+                str(exc)[:200],
+            )
+        await release()
+        raise
     except BaseException:
         await release()
         raise
@@ -3968,7 +4067,28 @@ async def _dispatch_chat(messages, model, stream: bool, options: Optional[dict] 
                 mode_options.pop("_auth_token", None)
                 mode_options.pop("_account_id", None)
             if mode == "solo":
-                return await run_solo_chat(messages, model, stream, mode_options)
+                try:
+                    return await run_solo_chat(messages, model, stream, mode_options)
+                except trae_solo.SoloUpstreamError as exc:
+                    if (
+                        stream
+                        or mode_options.get("_solo_risk_retried")
+                        or trae_solo.cooldown_kind_for(exc) != "risk"
+                    ):
+                        raise
+                    retry_options = await _solo_next_risk_options(
+                        mode_options, str(mode_options.get("_account_id") or "")
+                    )
+                    if not retry_options:
+                        raise
+                    logger.warning(
+                        "solo risk control, retrying once on account=%s model=%s",
+                        retry_options.get("_account_id"),
+                        model,
+                    )
+                    return await run_solo_chat(
+                        messages, model, stream, retry_options
+                    )
             if mode == "cli":
                 return await run_cli_chat(messages, model, stream, mode_options)
             if mode == "web":

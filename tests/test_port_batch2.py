@@ -91,5 +91,39 @@ class RiskControlTests(unittest.TestCase):
         self.assertFalse(err.retryable)
 
 
+class PollingExcludeTests(unittest.TestCase):
+    def test_next_polling_account_skips_excluded_cooling_accounts(self):
+        from unittest.mock import patch
+        from src import auth
+
+        accounts = {
+            "a": {"token": "tok-a", "user_id": "a"},
+            "b": {"token": "tok-b", "user_id": "b"},
+            "c": {"token": "tok-c", "user_id": "c"},
+        }
+        old_accounts = dict(auth._accounts)
+        old_active = auth._active_account
+        old_poll = auth._poll_enabled
+        old_cursor = auth._rotation_cursor
+        old_mode = auth._polling_mode
+        old_auth = auth._auth
+        try:
+            auth._accounts = {k: dict(v) for k, v in accounts.items()}
+            auth._active_account = "a"
+            auth._poll_enabled = True
+            auth._polling_mode = "round-robin"
+            auth._rotation_cursor = 0
+            with patch.object(auth, "_save_accounts"):
+                auth.next_polling_account(exclude_ids={"b"})
+            self.assertEqual(auth._active_account, "c")
+        finally:
+            auth._accounts = old_accounts
+            auth._active_account = old_active
+            auth._poll_enabled = old_poll
+            auth._rotation_cursor = old_cursor
+            auth._polling_mode = old_mode
+            auth._auth = old_auth
+
+
 if __name__ == "__main__":
     unittest.main()
