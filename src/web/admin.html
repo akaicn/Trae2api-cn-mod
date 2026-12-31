@@ -165,6 +165,7 @@ tbody tr:last-child td{border-bottom:0}
 .tag.bad{background:#fef2f2;color:var(--err)}
 .tag.info{background:#eef2ff;color:#4338ca}
 .tag.new{background:#f5f3ff;color:#7c3aed}
+.tag.off{background:#f1f5f9;color:#64748b;border:1px dashed #cbd5e1}
 .badge{display:inline-block;min-width:30px;text-align:center;padding:1px 7px;border-radius:6px;
   font-family:var(--mono);font-size:11px;font-weight:600}
 .badge.ok{color:var(--ok);background:#ecfdf5}
@@ -180,6 +181,14 @@ tbody tr:last-child td{border-bottom:0}
 .ac-bad::before{background:#f87171}
 .acct:hover{border-color:var(--line2);background:#f4f6fa}
 .acct.active{border-color:var(--acc);box-shadow:0 0 0 3px rgba(79,70,229,.12)}
+/* 模型请求已禁用：卡片灰显 + 虚线边框，但签到/积分信息仍可读 */
+.acct.model-off{background:#f8f9fb;border-style:dashed;border-color:#d7dce5}
+.acct.model-off::before{background:#94a3b8}
+.acct.model-off:hover{background:#f4f5f8}
+.acct.model-off .ahead{background:#f1f5f9;color:#94a3b8;filter:grayscale(1)}
+.acct.model-off .amain{opacity:.72}
+.acct.model-off .arow b{color:#64748b}
+.acct.model-off .credit b{color:#94a3b8}
 .ahead{width:36px;height:36px;border-radius:9px;flex:none;margin-top:1px;display:flex;align-items:center;
   justify-content:center;font-weight:700;font-size:14px}
 .ac-ok .ahead{background:#ecfdf5;color:var(--ok)}
@@ -674,12 +683,13 @@ function paintAccounts(d, force) {
       const tot = total.unlimited ? '∞' : (total.remaining !== undefined && total.remaining !== null ? Number(total.remaining).toFixed(0) : '–');
       const ini = esc((a.label || a.user_id || '?').trim().charAt(0).toUpperCase() || '?');
       const sc = a.is_valid === false ? 'bad' : checked ? 'ok' : 'cool';
+      const modelOff = a.model_enabled === false;
       const st = a.is_valid === false ? '<span class="tag bad">失效</span>'
         : checked ? '<span class="tag ok">已签到</span>' : '<span class="tag cool">未签到</span>';
-      return `<div class="acct ac-${sc}${isActive ? ' active' : ''}">
+      return `<div class="acct ac-${sc}${isActive ? ' active' : ''}${modelOff ? ' model-off' : ''}">
       <div class="ahead">${ini}</div>
       <div class="amain">
-        <div class="arow"><b>${esc(a.label || a.user_id || a.id)}</b>${isActive ? '<span class="tag info">当前</span>' : ''}${st}
+        <div class="arow"><b>${esc(a.label || a.user_id || a.id)}</b>${isActive ? '<span class="tag info">当前</span>' : ''}${st}${modelOff ? '<span class="tag off" title="该账号仍正常参与签到，但不会接收模型请求">仅签到</span>' : ''}
           <span class="credit">积分<b>${rem}</b></span></div>
         <div class="uid">${esc(a.user_id || a.id)}</div>
         <div class="astats">
@@ -689,7 +699,7 @@ function paintAccounts(d, force) {
         </div>
         <div class="aacts">
           <button class="btn${checked ? ' done' : ' primary'}" onclick="checkinOne('${esc(a.id)}',this)"${checked ? ' disabled' : ''}>${checked ? '今日已签' : '签到'}</button>
-          <button class="btn${a.model_enabled === false ? ' done' : ''}" onclick="toggleModelEnabled('${esc(a.id)}', ${a.model_enabled !== false}, this)">${a.model_enabled === false ? '模型已禁用' : '模型启用中'}</button>
+          <button class="btn${modelOff ? ' done' : ''}" onclick="toggleModelEnabled('${esc(a.id)}', ${modelOff ? 'false' : 'true'}, this)">${modelOff ? '模型已禁用' : '模型启用中'}</button>
           <button class="btn" onclick="switchAccount('${esc(a.id)}',this)"${isActive ? ' disabled' : ''}>切换</button>
           <button class="btn danger" onclick="removeAccount('${esc(a.id)}')">删除</button>
         </div>
