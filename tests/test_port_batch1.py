@@ -194,9 +194,18 @@ class MaxModeCatalogTests(unittest.TestCase):
             "deepseek-v4.1-flash",
             user_id="u",
             raw_model_name="deepseek-v4.1-flash__max",
+            max_tokens=100000,
         )
         self.assertEqual(v3["config_name"], "deepseek-v4.1-flash")
         self.assertEqual(v3["model_name"], "deepseek-v4.1-flash__max")
+        self.assertEqual(v3["max_tokens"], 64000)
+        base_v3 = trae_agent_v3.build_task_body(
+            [{"role": "user", "content": "hi"}],
+            "deepseek-v4.1-flash",
+            user_id="u",
+            max_tokens=100000,
+        )
+        self.assertEqual(base_v3["max_tokens"], 32768)
 
 
 if __name__ == "__main__":

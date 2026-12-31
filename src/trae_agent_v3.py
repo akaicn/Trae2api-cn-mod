@@ -483,7 +483,14 @@ def build_task_body(
         "raw_rules": [],
     }
     if isinstance(max_tokens, (int, float)) and not isinstance(max_tokens, bool) and max_tokens > 0:
-        body["max_tokens"] = min(int(max_tokens), 32768)
+        # The 1M Max profile carries a 64K output detail; the base profile is
+        # capped at 32K by the gateway.
+        output_cap = (
+            64000
+            if str(raw_model_name or "").strip().lower().endswith("__max")
+            else 32768
+        )
+        body["max_tokens"] = min(int(max_tokens), output_cap)
     if reasoning_effort_level:
         body["reasoning_effort"] = str(reasoning_effort_level)
     return body
