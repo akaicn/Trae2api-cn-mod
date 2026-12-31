@@ -270,6 +270,7 @@ def build_task_body(
     user_id: str = "",
     device_id: str = "",
     reasoning_effort_level: str = "",
+    raw_model_name: str = "",
 ) -> dict[str, Any]:
     """Build one create_agent_task JSON body."""
     prompt, system_prompt = _flatten_messages(messages)
@@ -372,7 +373,7 @@ def build_task_body(
         "agent_type": "solo_agent",
         "function": "solo_agent",
         "config_name": model,
-        "model_name": model,
+        "model_name": raw_model_name or model,
         "config_source": 1,
         "agent_version": "v3",
         "mode_type": 2,

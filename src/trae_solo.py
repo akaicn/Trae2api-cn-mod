@@ -37,7 +37,7 @@ from typing import Any, AsyncIterator, Mapping, Optional
 import httpx
 
 from . import images
-from .model_limits import descriptor_reasoning_config
+from .model_limits import descriptor_max_profile, descriptor_reasoning_config
 from .reasoning_effort import supported_levels
 
 logger = logging.getLogger("trae2api.solo")
@@ -324,6 +324,7 @@ def build_solo_body(
     max_tokens: Optional[int] = None,
     session_id: str = "",
     reasoning_effort_level: str = "",
+    raw_model_name: str = "",
 ) -> dict[str, Any]:
     """Build one ``llm_utils_chat`` request body."""
     name = str(model or "").strip() or "glm-5.2"
@@ -334,6 +335,8 @@ def build_solo_body(
         "config_name": name,
         "model": name,
     }
+    if raw_model_name and raw_model_name != name:
+        body["model_name"] = str(raw_model_name)
     if session_id:
         body["session_id"] = session_id
     normalized = _wire_tools(tools)
@@ -473,7 +476,15 @@ async def fetch_model_catalog(
     """
     headers = solo_headers(token, user_id, stream=False)
     seen: dict[str, dict] = {}
-    for function in ("solo_work_remote", "solo_work_lite"):
+    # Agent/SOLO catalogs carry the 1M Max profile and the Agent reasoning
+    # options that the Trae client shows in its model picker.  Work catalogs
+    # are kept as fallback only and never overwrite an Agent entry.
+    for function in (
+        "solo_agent",
+        "solo_agent_remote",
+        "solo_work_remote",
+        "solo_work_lite",
+    ):
         try:
             response = await client.post(
                 solo_base_url() + MODELS_PATH,
@@ -531,13 +542,26 @@ def catalog_model_entry(config: Mapping[str, Any]) -> dict[str, Any]:
         advertised = int(window.get("dev") or window.get("default") or 0)
     else:
         advertised = 0
-    prompt_max = 0
-    max_output = 0
-    for detail in config.get("model_detail_list") or []:
-        if not isinstance(detail, Mapping):
-            continue
-        prompt_max = max(prompt_max, int(detail.get("prompt_max_tokens") or 0))
-        max_output = max(max_output, int(detail.get("max_tokens") or 0))
+    max_profile = descriptor_max_profile(config)
+    details = [
+        detail
+        for detail in (config.get("model_detail_list") or [])
+        if isinstance(detail, Mapping)
+    ]
+    base_detail = next(
+        (
+            detail
+            for detail in details
+            if str(detail.get("model_name") or "").strip().casefold().endswith("__dev")
+        ),
+        details[0] if details else None,
+    )
+    prompt_max = int((base_detail or {}).get("prompt_max_tokens") or 0)
+    max_output = int((base_detail or {}).get("max_tokens") or 0)
+    if not prompt_max or not max_output:
+        for detail in details:
+            prompt_max = max(prompt_max, int(detail.get("prompt_max_tokens") or 0))
+            max_output = max(max_output, int(detail.get("max_tokens") or 0))
     try:
         contact = json.loads(config.get("display_contact_config") or "{}")
     except (TypeError, ValueError):
@@ -560,14 +584,17 @@ def catalog_model_entry(config: Mapping[str, Any]) -> dict[str, Any]:
             levels = supported_levels(config)
             if levels:
                 capabilities["reasoning_effort"] = levels
+    if max_profile:
+        capabilities["max_mode"] = True
+        capabilities["max_context"] = int(max_profile.get("context") or 0)
     return {
         "id": name,
         "object": "model",
         "owned_by": "trae",
         "display_name": label,
 
-        # OpenAI clients read context_window; report the enforced prompt budget
-        # when known, falling back to the advertised tier number.
+        # Base Agent profile.  The 1M Max profile is exposed separately below;
+        # clients that understand max_mode can opt into it per request.
         "context_window": prompt_max or advertised,
         "context_window_advertised": advertised,
         "prompt_max_tokens": prompt_max,
@@ -576,6 +603,10 @@ def catalog_model_entry(config: Mapping[str, Any]) -> dict[str, Any]:
         "multimodal": bool(display.get("multimodal")),
         "is_new": bool(display.get("is_new")),
         "credit_rate": rate,
+        "max_mode": bool(max_profile),
+        "max_context_window": int(max_profile.get("context") or 0) if max_profile else None,
+        "max_prompt_tokens": int(max_profile.get("prompt") or 0) if max_profile else None,
+        "max_output_tokens_max": int(max_profile.get("output") or 0) if max_profile else None,
         "reasoning_effort_config": reasoning if reasoning is not None else None,
         "capabilities": capabilities,
     }

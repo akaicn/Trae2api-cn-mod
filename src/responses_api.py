@@ -1008,6 +1008,8 @@ def normalize_request(
         "frequency_penalty",
         "seed",
         "reasoning_effort",
+        "trae_max_mode",
+        "max_mode",
         "stream_options",
         "response_format",
         "service_tier",

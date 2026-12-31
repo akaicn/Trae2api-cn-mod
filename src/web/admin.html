@@ -428,8 +428,10 @@ tbody tr:last-child td{border-bottom:0}
         <label class="rghint">时间</label>
         <input class="kinput" id="autoCheckinTime" type="time" value="08:30" style="width:110px">
         <label class="rghint"><input type="checkbox" id="reasoningOutputEnabled"> 输出完整思考链</label>
+        <label class="rghint"><input type="checkbox" id="maxModeEnabled"> 1M 上下文（Max 模式）</label>
+        <input class="kinput" id="maxModeModels" placeholder="生效模型（逗号分隔，留空=全部支持 Max 的模型）" style="min-width:280px">
       </div>
-      <div class="rghint" style="margin-top:8px"><b>签到间隔</b>＝一键签到时相邻两个账号之间的等待秒数（错峰防风控）；<b>自定义上游</b>＝覆盖 Trae API 网关地址，日常请留空用默认值；<b>每日自动签到</b>按北京时间运行；<b>完整思考链</b>等价 <code>TRAE_VERBOSE_REASONING=1</code>。</div>
+      <div class="rghint" style="margin-top:8px"><b>签到间隔</b>＝一键签到时相邻两个账号之间的等待秒数（错峰防风控）；<b>自定义上游</b>＝覆盖 Trae API 网关地址，日常请留空用默认值；<b>每日自动签到</b>按北京时间运行；<b>完整思考链</b>等价 <code>TRAE_VERBOSE_REASONING=1</code>；<b>1M 上下文</b>会对支持 max profile 的模型自动选择 <code>模型__max</code> 上游明细。</div>
     </div>
     <div class="card">
       <h2><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5.5c0 4.3-2.9 7.3-7 9-4.1-1.7-7-4.7-7-9V6z"/></svg>账号安全</h2>
@@ -966,6 +968,11 @@ async function loadSettings() {
     const ro = await api('/api/reasoning-output');
     $('reasoningOutputEnabled').checked = !!ro.enabled;
   } catch (e) { /* keep defaults */ }
+  try {
+    const mm = await api('/api/max-mode');
+    $('maxModeEnabled').checked = !!mm.enabled;
+    $('maxModeModels').value = mm.models || '';
+  } catch (e) { /* keep defaults */ }
 }
 async function saveSettings(btn) {
   busy(btn, true);
@@ -981,6 +988,10 @@ async function saveSettings(btn) {
       time: $('autoCheckinTime').value || '08:30',
     });
     await post('/api/reasoning-output', { enabled: $('reasoningOutputEnabled').checked });
+    await post('/api/max-mode', {
+      enabled: $('maxModeEnabled').checked,
+      models: $('maxModeModels').value.trim(),
+    });
     toast('设置已保存', true);
     loadSettings();
   } catch (e) { toast(String(e.message || e), false); }

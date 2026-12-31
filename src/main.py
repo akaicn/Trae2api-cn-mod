@@ -82,6 +82,7 @@ from .auth_helper import (
 from .model_limits import (
     clamp_max_completion_tokens,
     descriptor_max_context,
+    descriptor_max_profile,
     descriptor_supports_max_mode,
 )
 from .stats_agg import stats_agg
@@ -196,6 +197,8 @@ CHAT_OPTION_FIELDS = (
     "frequency_penalty",
     "seed",
     "reasoning_effort",
+    "trae_max_mode",
+    "max_mode",
     "stream_options",
     "response_format",
     "service_tier",
@@ -2863,6 +2866,31 @@ async def _agent_v3_events(
         yield item
 
 
+def _solo_max_profile(
+    model: str, descriptor: Optional[Mapping[str, Any]], options: Optional[Mapping[str, Any]]
+) -> dict[str, Any]:
+    """Return the live 1M Max profile when Max mode is requested/allowed."""
+    if not isinstance(descriptor, Mapping):
+        return {}
+    options = options or {}
+    requested: Optional[bool] = None
+    for key in ("trae_max_mode", "max_mode"):
+        if key in options:
+            requested = _truthy(options.get(key))
+            break
+    settings = auth.get_max_mode_settings()
+    if requested is None:
+        requested = bool(settings.get("enabled"))
+    if not requested:
+        return {}
+    allowed = str(settings.get("models") or "").strip()
+    if allowed:
+        names = {item.strip().lower() for item in allowed.split(",") if item.strip()}
+        if str(model or "").strip().lower() not in names:
+            return {}
+    return descriptor_max_profile(descriptor)
+
+
 async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] = None):
     """SOLO ``llm_utils_chat`` channel: native tools and structured tool_calls.
 
@@ -2915,6 +2943,17 @@ async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] =
                 model,
                 requested_effort,
             )
+    max_profile = _solo_max_profile(model, descriptor, options)
+    raw_model_name = ""
+    if max_profile:
+        raw_model_name = str(max_profile.get("model_name") or f"{model}__max")
+        logger.info(
+            "solo max mode applied id=%s model=%s raw_model=%s context=%s",
+            request_id,
+            model,
+            raw_model_name,
+            max_profile.get("context"),
+        )
     body = trae_solo.build_solo_body(
         messages,
         model,
@@ -2923,6 +2962,7 @@ async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] =
         max_tokens=options.get("max_tokens") or options.get("max_completion_tokens"),
         session_id=str(options.get("session_id") or options.get("sessionId") or ""),
         reasoning_effort_level=effort_level,
+        raw_model_name=raw_model_name,
     )
     logger.info(
         "solo chat start id=%s account=%s model=%s messages=%d tools=%d history_tool_msgs=%d",
@@ -2968,6 +3008,7 @@ async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] =
             max_tokens=options.get("max_tokens") or options.get("max_completion_tokens"),
             user_id=user_id,
             reasoning_effort_level=effort_level,
+            raw_model_name=raw_model_name,
         )
         if stream:
             async def gen():

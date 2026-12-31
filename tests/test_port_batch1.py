@@ -150,5 +150,54 @@ class ContinuationPortTests(unittest.TestCase):
         self.assertEqual(msgs[-1]["role"], "user")
 
 
+class MaxModeCatalogTests(unittest.TestCase):
+    def test_catalog_entry_exposes_1m_max_profile_and_agent_reasoning(self):
+        entry = trae_solo.catalog_model_entry(
+            {
+                "config_name": "deepseek-v4.1-flash",
+                "display_config": {"display_name": "DeepSeek-V4.1-Flash", "multimodal": True},
+                "context_window_tokens": {"dev": 200000, "max": 1000000},
+                "model_detail_list": [
+                    {"model_name": "deepseek-v4.1-flash__dev", "max_tokens": 32000, "prompt_max_tokens": 168000},
+                    {"model_name": "deepseek-v4.1-flash__max", "max_tokens": 64000, "prompt_max_tokens": 936000},
+                ],
+                "reasoning_effort_config": {
+                    "support_thinking": True,
+                    "options": ["light", "high", "extra_high"],
+                    "default_level": "high",
+                },
+            }
+        )
+        self.assertEqual(entry["context_window"], 168000)
+        self.assertEqual(entry["max_output_tokens"], 32000)
+        self.assertTrue(entry["max_mode"])
+        self.assertEqual(entry["max_context_window"], 1000000)
+        self.assertEqual(entry["max_prompt_tokens"], 936000)
+        self.assertEqual(entry["max_output_tokens_max"], 64000)
+        self.assertTrue(entry["capabilities"]["max_mode"])
+        self.assertEqual(entry["capabilities"]["max_context"], 1000000)
+        self.assertEqual(
+            entry["capabilities"]["reasoning_effort"],
+            ["light", "high", "extra_high"],
+        )
+
+    def test_build_bodies_use_base_config_name_and_raw_max_model_name(self):
+        solo = trae_solo.build_solo_body(
+            [{"role": "user", "content": "hi"}],
+            "deepseek-v4.1-flash",
+            raw_model_name="deepseek-v4.1-flash__max",
+        )
+        self.assertEqual(solo["config_name"], "deepseek-v4.1-flash")
+        self.assertEqual(solo["model_name"], "deepseek-v4.1-flash__max")
+        v3 = trae_agent_v3.build_task_body(
+            [{"role": "user", "content": "hi"}],
+            "deepseek-v4.1-flash",
+            user_id="u",
+            raw_model_name="deepseek-v4.1-flash__max",
+        )
+        self.assertEqual(v3["config_name"], "deepseek-v4.1-flash")
+        self.assertEqual(v3["model_name"], "deepseek-v4.1-flash__max")
+
+
 if __name__ == "__main__":
     unittest.main()
